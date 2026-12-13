@@ -1,5 +1,9 @@
 import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
 import { ComfyWidgets } from "../../scripts/widgets.js";
+
+const MAX_DYNAMIC_INPUTS = 32;
+const MAX_INSPECTOR_MODEL_OUTPUTS = 64;
 
 const SWITCH_NAMES = [
     "diagnostics",
@@ -84,17 +88,25 @@ function resolveUpstreamModelName(node, inp, slotIndex, visited = new Set()) {
     const originNode = graph.getNodeById(linkObj.origin_id);
     if (!originNode) return null;
 
+    if (originNode.type === "AnimaDtypeConverter") {
+        const expectedName = `input_${linkObj.origin_slot + 1}`;
+        const namedIdx = (originNode.inputs || []).findIndex((x) => x?.name === expectedName);
+        const targetSlot = namedIdx !== -1 ? namedIdx : linkObj.origin_slot;
+        const targetInp = originNode.inputs?.[targetSlot] || originNode.inputs?.[0];
+        if (targetInp) {
+            return resolveUpstreamModelName(originNode, targetInp, targetSlot, visited);
+        }
+    }
+
     if (
         originNode.type === "Reroute" ||
-        originNode.type === "AnimaDtypeConverter" ||
         (originNode.inputs?.length === 1 &&
             originNode.outputs?.length === 1 &&
             (!originNode.widgets || originNode.widgets.length === 0))
     ) {
-        const targetSlot = originNode.type === "AnimaDtypeConverter" ? linkObj.origin_slot : 0;
-        const targetInp = originNode.inputs?.[targetSlot] || originNode.inputs?.[0];
+        const targetInp = originNode.inputs?.[0];
         if (targetInp) {
-            return resolveUpstreamModelName(originNode, targetInp, targetSlot, visited);
+            return resolveUpstreamModelName(originNode, targetInp, 0, visited);
         }
     }
 
@@ -286,6 +298,20 @@ function ensureConfiguredSlotsExist(node, info) {
 
 app.registerExtension({
     name: "KittenMerger.InspectorUI",
+    setup() {
+        if (!window.__kittenMergerProgressBound) {
+            window.__kittenMergerProgressBound = true;
+            api.addEventListener("kitten_merger_progress", (ev) => {
+                const d = ev.detail;
+                if (!d || !d.node_id) return;
+                const node =
+                    app.graph?.getNodeById(Number(d.node_id)) || app.graph?.getNodeById(d.node_id);
+                if (node && typeof node._updateProgressBanner === "function") {
+                    node._updateProgressBanner(d.phase, d.detail, d.current, d.total);
+                }
+            });
+        }
+    },
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
         if (nodeData.name !== "ModelMergeInspector") {
             return;
@@ -313,7 +339,7 @@ app.registerExtension({
             const rzWidget = node.widgets?.find((x) => x.name === "replace_zeros");
             const modeWidget = node.widgets?.find((x) => x.name === "replace_zeros_mode");
             const fromWidget = node.widgets?.find((x) => x.name === "replace_zeros_from");
-            const active = rzWidget && rzWidget.value !== "none";
+            const active = Boolean(rzWidget && rzWidget.value !== "none");
 
             for (const w of [modeWidget, fromWidget]) {
                 if (w) {
@@ -352,7 +378,10 @@ app.registerExtension({
                     }
                 });
 
-                const targetInputCount = Math.min(32, Math.max(1, highestConnectedInput + 1));
+                const targetInputCount = Math.min(
+                    MAX_DYNAMIC_INPUTS,
+                    Math.max(1, highestConnectedInput + 1)
+                );
                 const desiredInputCount = canShrink
                     ? targetInputCount
                     : Math.max(targetInputCount, highestExistingInput);
@@ -385,14 +414,24 @@ app.registerExtension({
                     }
                 }
 
+                const directConnectedNums = [];
+                const directInputLabels = {};
                 node.inputs.forEach((inp, idx) => {
-                    if (!/^model_\d+$/.test(inp.name || "")) return;
+                    const m = /^model_(\d+)$/.exec(inp.name || "");
+                    if (!m) return;
+                    const k = parseInt(m[1], 10);
                     const connected = isInputSlotConnected(node, inp, idx);
                     const resolved = connected ? resolveUpstreamModelName(node, inp, idx) : null;
                     const targetLabel = connected && resolved ? resolved : inp.name;
                     if (inp.label !== targetLabel) {
                         inp.label = targetLabel;
                         didMutate = true;
+                    }
+                    if (connected) {
+                        directConnectedNums.push(k);
+                        if (targetLabel && targetLabel !== inp.name) {
+                            directInputLabels[k] = targetLabel;
+                        }
                     }
                 });
 
@@ -401,29 +440,45 @@ app.registerExtension({
                 }
 
                 const desiredOutputs = [{ name: "report", label: "report", type: "STRING" }];
+                const desiredNameSet = new Set(["report"]);
                 const bundledOuts = getUpstreamMergerOutputs(node);
 
-                const directInputLabels = {};
-                node.inputs.forEach((inp, idx) => {
-                    const m = /^model_(\d+)$/.exec(inp.name || "");
-                    if (m && isInputSlotConnected(node, inp, idx) && inp.label && inp.label !== inp.name) {
-                        directInputLabels[parseInt(m[1], 10)] = inp.label;
-                    }
-                });
-
                 if (bundledOuts && bundledOuts.length > 0) {
-                    for (let i = 0; i < bundledOuts.length; i++) {
-                        const bo = { ...bundledOuts[i] };
-                        if (directInputLabels[i + 1]) {
-                            bo.label = directInputLabels[i + 1];
+                    for (const rawSpec of bundledOuts) {
+                        const bo = { ...rawSpec };
+                        const mPass = /^model_(\d+)$/.exec(bo.name || "");
+                        if (mPass) {
+                            const k = parseInt(mPass[1], 10);
+                            if (directInputLabels[k]) {
+                                bo.label = directInputLabels[k];
+                            }
                         }
-                        desiredOutputs.push(bo);
+                        if (!desiredNameSet.has(bo.name)) {
+                            desiredOutputs.push(bo);
+                            desiredNameSet.add(bo.name);
+                        }
+                    }
+                    directConnectedNums.sort((a, b) => a - b);
+                    for (const k of directConnectedNums) {
+                        const slotName = `model_${k}`;
+                        if (!desiredNameSet.has(slotName)) {
+                            desiredOutputs.push({
+                                name: slotName,
+                                label: directInputLabels[k] || slotName,
+                                type: "MODEL",
+                            });
+                            desiredNameSet.add(slotName);
+                        }
                     }
                 } else {
                     let highestOutputNeeded = Math.max(1, highestConnectedInput);
                     node.outputs.forEach((out, idx) => {
-                        if (idx >= 1 && out.links && out.links.length > 0) {
-                            highestOutputNeeded = Math.max(highestOutputNeeded, idx);
+                        if (idx >= 1 && out?.links && out.links.length > 0) {
+                            const mOut = /^model_(\d+)$/.exec(out.name || "");
+                            highestOutputNeeded = Math.max(
+                                highestOutputNeeded,
+                                mOut ? parseInt(mOut[1], 10) : idx
+                            );
                         }
                     });
                     for (let i = 1; i <= highestOutputNeeded; i++) {
@@ -433,39 +488,95 @@ app.registerExtension({
                             label: directInputLabels[i] || slotName,
                             type: "MODEL",
                         });
+                        desiredNameSet.add(slotName);
                     }
                 }
 
-                for (let idx = desiredOutputs.length; idx < node.outputs.length; idx++) {
-                    const out = node.outputs[idx];
-                    if (out && Array.isArray(out.links) && out.links.length > 0) {
-                        desiredOutputs.push({
-                            name: out.name || `model_${idx}`,
-                            label: out.label || out.name || `model_${idx}`,
-                            type: out.type || "MODEL",
-                        });
+                if (!canShrink) {
+                    for (let idx = 1; idx < node.outputs.length; idx++) {
+                        const out = node.outputs[idx];
+                        if (
+                            out &&
+                            out.name &&
+                            !desiredNameSet.has(out.name) &&
+                            Array.isArray(out.links) &&
+                            out.links.length > 0
+                        ) {
+                            desiredOutputs.push({
+                                name: out.name,
+                                label: out.label || out.name,
+                                type: out.type || "MODEL",
+                            });
+                            desiredNameSet.add(out.name);
+                        }
                     }
                 }
 
-                while (node.outputs.length < desiredOutputs.length) {
-                    const spec = desiredOutputs[node.outputs.length];
-                    node.addOutput(spec.name, spec.type);
-                    didMutate = true;
+                const maxTotalOutputs = MAX_INSPECTOR_MODEL_OUTPUTS + 1;
+                if (desiredOutputs.length > maxTotalOutputs) {
+                    desiredOutputs.length = maxTotalOutputs;
                 }
 
-                if (canShrink && node.outputs.length > desiredOutputs.length) {
-                    trimNodeOutputs(node, desiredOutputs.length);
-                    didMutate = true;
-                }
+                const finalNameSet = new Set(desiredOutputs.map((d) => d.name));
+                const structureMatches =
+                    node.outputs.length === desiredOutputs.length &&
+                    node.outputs.every(
+                        (out, idx) =>
+                            out &&
+                            out.name === desiredOutputs[idx].name &&
+                            out.type === desiredOutputs[idx].type
+                    );
 
-                for (let i = 0; i < desiredOutputs.length; i++) {
-                    const out = node.outputs[i];
-                    const spec = desiredOutputs[i];
-                    if (out && (out.name !== spec.name || out.label !== spec.label)) {
+                if (!structureMatches) {
+                    didMutate = true;
+                    const savedLinksByName = new Map();
+
+                    for (let i = node.outputs.length - 1; i >= 0; i--) {
+                        const out = node.outputs[i];
+                        if (!out) continue;
+                        if (finalNameSet.has(out.name)) {
+                            if (Array.isArray(out.links) && out.links.length > 0) {
+                                savedLinksByName.set(out.name, [...out.links]);
+                            }
+                            out.links = [];
+                        } else if (Array.isArray(out.links) && out.links.length > 0) {
+                            node.disconnectOutput(i);
+                        }
+                    }
+
+                    while (node.outputs.length < desiredOutputs.length) {
+                        const spec = desiredOutputs[node.outputs.length];
+                        node.addOutput(spec.name, spec.type);
+                    }
+                    if (node.outputs.length > desiredOutputs.length) {
+                        trimNodeOutputs(node, desiredOutputs.length);
+                    }
+
+                    const graph = node.graph || app.graph;
+                    for (let idx = 0; idx < desiredOutputs.length; idx++) {
+                        const spec = desiredOutputs[idx];
+                        const out = node.outputs[idx];
+                        if (!out) continue;
                         out.name = spec.name;
                         out.label = spec.label;
                         out.type = spec.type;
-                        didMutate = true;
+                        const restoredLinks = savedLinksByName.get(spec.name) || [];
+                        out.links = restoredLinks;
+                        for (const linkId of restoredLinks) {
+                            const linkObj = getGraphLinkById(graph, linkId);
+                            if (linkObj) {
+                                linkObj.origin_slot = idx;
+                            }
+                        }
+                    }
+                } else {
+                    for (let idx = 0; idx < desiredOutputs.length; idx++) {
+                        const spec = desiredOutputs[idx];
+                        const out = node.outputs[idx];
+                        if (out && out.label !== spec.label) {
+                            out.label = spec.label;
+                            didMutate = true;
+                        }
                     }
                 }
             } finally {
@@ -534,7 +645,10 @@ app.registerExtension({
             this._updateProgressBanner = (phase, detail, current, total) => {
                 if (!this._displayWidget) return;
                 if (!phase || phase === "done") return;
-                const pct = Math.max(0, Math.min(100, Math.round((current / Math.max(1, total)) * 100)));
+                const pct = Math.max(
+                    0,
+                    Math.min(100, Math.round((current / Math.max(1, total)) * 100))
+                );
                 const barWidth = 28;
                 const filled = Math.round((pct / 100) * barWidth);
                 const bar = "█".repeat(filled) + "░".repeat(Math.max(0, barWidth - filled));
@@ -548,9 +662,9 @@ app.registerExtension({
                 const w = this.widgets?.find((x) => x.name === swName);
                 if (w) {
                     const origCallback = w.callback;
-                    w.callback = () => {
+                    w.callback = (...args) => {
                         if (origCallback) {
-                            origCallback.apply(w, arguments);
+                            origCallback.apply(w, args);
                         }
                         updateNodeDisplay(this);
                     };
@@ -560,9 +674,9 @@ app.registerExtension({
             const rzWidget = this.widgets?.find((x) => x.name === "replace_zeros");
             if (rzWidget) {
                 const origCallback = rzWidget.callback;
-                rzWidget.callback = () => {
+                rzWidget.callback = (...args) => {
                     if (origCallback) {
-                        origCallback.apply(rzWidget, arguments);
+                        origCallback.apply(rzWidget, args);
                     }
                     syncZeroReplaceWidgets(this);
                 };
@@ -588,7 +702,7 @@ app.registerExtension({
         };
 
         const onDrawBackground = nodeType.prototype.onDrawBackground;
-        nodeType.prototype.onDrawBackground = function (ctx) {
+        nodeType.prototype.onDrawBackground = function () {
             const now = performance.now();
             if (!this._lastSlotCheckTime || now - this._lastSlotCheckTime > 400) {
                 this._lastSlotCheckTime = now;

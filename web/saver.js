@@ -1,5 +1,7 @@
 import { app } from "../../scripts/app.js";
 
+const MAX_DYNAMIC_INPUTS = 32;
+
 function cleanModelName(raw) {
     if (!raw || typeof raw !== "string") return "";
     let s = raw.trim().replace(/^\[[^\]]+\]\s*/, "");
@@ -74,17 +76,25 @@ function resolveUpstreamModelName(node, inp, slotIndex, visited = new Set()) {
     const originNode = graph.getNodeById(linkObj.origin_id);
     if (!originNode) return null;
 
+    if (originNode.type === "AnimaDtypeConverter") {
+        const expectedName = `input_${linkObj.origin_slot + 1}`;
+        const namedIdx = (originNode.inputs || []).findIndex((x) => x?.name === expectedName);
+        const targetSlot = namedIdx !== -1 ? namedIdx : linkObj.origin_slot;
+        const targetInp = originNode.inputs?.[targetSlot] || originNode.inputs?.[0];
+        if (targetInp) {
+            return resolveUpstreamModelName(originNode, targetInp, targetSlot, visited);
+        }
+    }
+
     if (
         originNode.type === "Reroute" ||
-        originNode.type === "AnimaDtypeConverter" ||
         (originNode.inputs?.length === 1 &&
             originNode.outputs?.length === 1 &&
             (!originNode.widgets || originNode.widgets.length === 0))
     ) {
-        const targetSlot = originNode.type === "AnimaDtypeConverter" ? linkObj.origin_slot : 0;
-        const targetInp = originNode.inputs?.[targetSlot] || originNode.inputs?.[0];
+        const targetInp = originNode.inputs?.[0];
         if (targetInp) {
-            return resolveUpstreamModelName(originNode, targetInp, targetSlot, visited);
+            return resolveUpstreamModelName(originNode, targetInp, 0, visited);
         }
     }
 
@@ -204,7 +214,7 @@ function trimNodeOutputs(node, targetLength) {
     }
 }
 
-function ensureConfiguredSlotsExist(node, info) {
+function ensureConfiguredSlotsExist(node, info, isConverter) {
     if (!info) return;
     if (!node.inputs) node.inputs = [];
     if (!node.outputs) node.outputs = [];
@@ -214,22 +224,28 @@ function ensureConfiguredSlotsExist(node, info) {
             if (!savedInp || !savedInp.name) continue;
             const existingIdx = node.inputs.findIndex((x) => x.name === savedInp.name);
             if (existingIdx === -1) {
-                node.addInput(savedInp.name, savedInp.type || "*");
+                const fallbackType = savedInp.name === "merge_schema" ? "STRING" : "*";
+                node.addInput(savedInp.name, savedInp.type || fallbackType);
             }
         }
     }
 
     if (Array.isArray(info.outputs)) {
+        const defaultName = (idx) =>
+            isConverter ? `output_${idx + 1}` : idx === 0 ? "saved_path" : `output_${idx + 1}`;
+        const defaultType = (idx) => (isConverter ? "*" : idx === 0 ? "STRING" : "*");
+
         while (node.outputs.length < info.outputs.length) {
-            const spec = info.outputs[node.outputs.length];
-            node.addOutput(spec?.name || `output_${node.outputs.length + 1}`, spec?.type || "*");
+            const idx = node.outputs.length;
+            const spec = info.outputs[idx];
+            node.addOutput(spec?.name || defaultName(idx), spec?.type || defaultType(idx));
         }
         trimNodeOutputs(node, info.outputs.length);
         for (let i = 0; i < info.outputs.length; i++) {
             if (info.outputs[i]?.name && node.outputs[i]) {
                 node.outputs[i].name = info.outputs[i].name;
                 node.outputs[i].label = info.outputs[i].label || info.outputs[i].name;
-                node.outputs[i].type = info.outputs[i].type || "*";
+                node.outputs[i].type = info.outputs[i].type || defaultType(i);
             }
         }
     }
@@ -249,14 +265,19 @@ app.registerExtension({
             const fmtWidget = node.widgets?.find((w) => w.name === "lora_format");
             const rankWidget = node.widgets?.find((w) => w.name === "lora_rank");
             const lokrWidget = node.widgets?.find((w) => w.name === "lokr_factor");
+            const clampWidget = node.widgets?.find((w) => w.name === "clamp_lora");
+            const doraWidget = node.widgets?.find((w) => w.name === "dora_scale");
             if (!fmtWidget) return;
 
             const isFullDiff = fmtWidget.value === "full_diff (lossless step)";
-            const doraWidget = node.widgets?.find((w) => w.name === "dora_scale");
-            if (doraWidget) doraWidget.disabled = isFullDiff;
+            const isSvd = fmtWidget.value === "lora (SVD)";
             const isLokr = fmtWidget.value === "lokr";
+            const isClamped = Boolean(clampWidget && clampWidget.value);
+
             if (rankWidget) rankWidget.disabled = isFullDiff;
-            if (lokrWidget) lokrWidget.disabled = !isLokr;
+            if (clampWidget) clampWidget.disabled = !isSvd;
+            if (lokrWidget) lokrWidget.disabled = !(isLokr || (isSvd && isClamped));
+            if (doraWidget) doraWidget.disabled = false;
             app.graph?.setDirtyCanvas(true, false);
         };
 
@@ -267,7 +288,8 @@ app.registerExtension({
             const originNode = graph.getNodeById(linkObj.origin_id);
             if (!originNode) return inp.name;
             const originOut = originNode.outputs?.[linkObj.origin_slot];
-            const outType = originOut?.type && originOut.type !== "*" ? String(originOut.type) : "";
+            const outType =
+                originOut?.type && originOut.type !== "*" ? String(originOut.type) : "";
             const upName = resolveUpstreamModelName(node, inp, slotIndex);
             if (upName && outType) return `${outType}: ${upName}`;
             if (upName) return upName;
@@ -307,8 +329,13 @@ app.registerExtension({
                     }
                 });
 
-                const targetCount = Math.min(32, Math.max(1, highestConnected + 1));
-                const desiredCount = canShrink ? targetCount : Math.max(targetCount, highestExisting);
+                const targetCount = Math.min(
+                    MAX_DYNAMIC_INPUTS,
+                    Math.max(1, highestConnected + 1)
+                );
+                const desiredCount = canShrink
+                    ? targetCount
+                    : Math.max(targetCount, highestExisting);
 
                 const existingNames = new Set(
                     node.inputs
@@ -344,7 +371,9 @@ app.registerExtension({
                     if (!m) return;
                     const k = parseInt(m[1], 10);
                     const connected = isInputSlotConnected(node, inp, idx);
-                    const targetLabel = connected ? resolveUniversalSlotLabel(node, inp, idx) : inp.name;
+                    const targetLabel = connected
+                        ? resolveUniversalSlotLabel(node, inp, idx)
+                        : inp.name;
                     slotLabels[k] = connected ? targetLabel : `output_${k}`;
                     if (inp.label !== targetLabel) {
                         inp.label = targetLabel;
@@ -359,6 +388,7 @@ app.registerExtension({
                             highestOutNeeded = Math.max(highestOutNeeded, idx + 1);
                         }
                     });
+                    highestOutNeeded = Math.min(MAX_DYNAMIC_INPUTS, highestOutNeeded);
 
                     while (node.outputs.length < highestOutNeeded) {
                         const nextIdx = node.outputs.length + 1;
@@ -403,7 +433,7 @@ app.registerExtension({
         const origConfigure = nodeType.prototype.configure;
         nodeType.prototype.configure = function (info) {
             this._isConfiguring = true;
-            ensureConfiguredSlotsExist(this, info);
+            ensureConfiguredSlotsExist(this, info, isConverter);
             const r = origConfigure ? origConfigure.apply(this, arguments) : undefined;
             syncUniversalSlots(this, { allowShrink: false });
             syncLoraWidgetsState(this);
@@ -424,13 +454,15 @@ app.registerExtension({
             if (isConverter && Array.isArray(this.outputs) && this.outputs.length > 1) {
                 trimNodeOutputs(this, 1);
             }
-            const fmtWidget = this.widgets?.find((w) => w.name === "lora_format");
-            if (fmtWidget) {
-                const origCb = fmtWidget.callback;
-                fmtWidget.callback = () => {
-                    if (origCb) origCb.apply(fmtWidget, arguments);
-                    syncLoraWidgetsState(this);
-                };
+            for (const wName of ["lora_format", "clamp_lora"]) {
+                const w = this.widgets?.find((x) => x.name === wName);
+                if (w) {
+                    const origCb = w.callback;
+                    w.callback = (...args) => {
+                        if (origCb) origCb.apply(w, args);
+                        syncLoraWidgetsState(this);
+                    };
+                }
             }
             syncUniversalSlots(this, { allowShrink: false });
             syncLoraWidgetsState(this);

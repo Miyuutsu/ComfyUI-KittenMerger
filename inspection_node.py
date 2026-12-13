@@ -4,10 +4,12 @@ import re
 import threading
 import time
 from datetime import datetime
-import torch
+from typing import Any
+
 import comfy.model_management
 import comfy.utils
 import folder_paths
+import torch
 
 from .merger_node import eval_single_key_stage_recipe
 from .utils import (
@@ -28,9 +30,10 @@ from .utils import (
 )
 
 MAX_INSPECTOR_OUTPUTS = 64
+MAX_MODEL_STATS_CACHE = 32
 
 
-def normalize_model_ref(token):
+def normalize_model_ref(token: str) -> str | None:
     t = token.strip().lower()
     m = re.match(r"^(?:model_|m)(\d+)$", t)
     if m:
@@ -41,11 +44,11 @@ def normalize_model_ref(token):
     return None
 
 
-def parse_compare_schema(schema_str, valid_m_ids):
+def parse_compare_schema(schema_str: str, valid_m_ids: set[str]) -> list[dict[str, Any]]:
     if not schema_str or not schema_str.strip():
         return []
 
-    rules = []
+    rules: list[dict[str, Any]] = []
     for part in schema_str.split(","):
         raw = part.strip()
         if not raw or "=" not in raw:
@@ -55,9 +58,10 @@ def parse_compare_schema(schema_str, valid_m_ids):
         if not rhs_id or rhs_id not in valid_m_ids:
             continue
 
-        lhs_terms = []
+        lhs_terms: list[tuple[float, str]] = []
         term_pattern = re.finditer(
-            r"([+-]?)\s*(?:(\d+(?:\.\d+)?)\s*\*?\s*)?(model_s\d+|stage_\d+|s\d+|model_\d+|m\d+)",
+            r"([+-]?)\s*(?:((?:\d+(?:\.\d*)?|\.\d+))\s*\*?\s*)?"
+            r"(model_s\d+|stage_\d+|s\d+|model_\d+|m\d+)",
             lhs_str,
             re.IGNORECASE,
         )
@@ -75,7 +79,26 @@ def parse_compare_schema(schema_str, valid_m_ids):
     return rules
 
 
-def parse_merger_json_schema(schema_str, models_dict):
+def _kmap_parents_present(
+    kmap: dict[str, int] | None,
+    remapped_palette: list[dict[str, float]],
+    valid_ids: set[str],
+) -> bool:
+    if not kmap:
+        return False
+    for p_idx in set(kmap.values()):
+        if p_idx < 0 or p_idx >= len(remapped_palette):
+            continue
+        for m_id, coeff in remapped_palette[p_idx].items():
+            if abs(coeff) > 1e-9 and m_id not in valid_ids:
+                return False
+    return True
+
+
+def parse_merger_json_schema(
+    schema_str: str,
+    models_dict: dict[str, Any],
+) -> list[dict[str, Any]] | None:
     if not schema_str or not schema_str.strip().startswith("{"):
         return None
     try:
@@ -84,13 +107,14 @@ def parse_merger_json_schema(schema_str, models_dict):
             return None
 
         m_ids = list(models_dict.keys())
+        valid_ids = set(m_ids)
         palette = data.get("palette", [])
         stage_key_maps = data.get("stage_key_maps") or {}
         stage_direct_maps = data.get("stage_direct_maps") or {}
         stage_summaries_by_id = data.get("stage_summaries_by_id") or {}
         default_key_map = data.get("key_map", {})
 
-        source_remap = {}
+        source_remap: dict[str, str] = {}
         for insp_m, mp in models_dict.items():
             src_id = getattr(mp, "_kitten_source_id", None)
             if src_id:
@@ -99,28 +123,37 @@ def parse_merger_json_schema(schema_str, models_dict):
             if st_id:
                 source_remap[st_id] = insp_m
 
-        remapped_palette = []
+        remapped_palette: list[dict[str, float]] = []
         for entry in palette:
-            remapped_entry = {}
+            remapped_entry: dict[str, float] = {}
             for src_m, coeff in entry.items():
                 mapped_m = source_remap.get(src_m, src_m)
                 remapped_entry[mapped_m] = remapped_entry.get(mapped_m, 0.0) + float(coeff)
             remapped_palette.append(remapped_entry)
 
-        rules = []
+        rules: list[dict[str, Any]] = []
         for insp_m in m_ids:
             mp = models_dict[insp_m]
             s_id = getattr(mp, "_kitten_stage_id", None)
             if s_id and (s_id in stage_direct_maps or s_id in stage_key_maps):
                 s_summary = stage_summaries_by_id.get(s_id, s_id)
-                active_kmap = stage_direct_maps.get(s_id) or stage_key_maps[s_id]
-                rules.append({
-                    "raw": f"Merger ({s_summary}) => {insp_m}",
-                    "rhs": insp_m,
-                    "palette": remapped_palette,
-                    "key_map": active_kmap,
-                    "is_kitten_json": True,
-                })
+                direct_kmap = stage_direct_maps.get(s_id)
+                root_kmap = stage_key_maps.get(s_id)
+                if _kmap_parents_present(direct_kmap, remapped_palette, valid_ids):
+                    active_kmap = direct_kmap
+                elif root_kmap:
+                    active_kmap = root_kmap
+                else:
+                    active_kmap = direct_kmap or {}
+                rules.append(
+                    {
+                        "raw": f"Merger ({s_summary}) => {insp_m}",
+                        "rhs": insp_m,
+                        "palette": remapped_palette,
+                        "key_map": active_kmap,
+                        "is_kitten_json": True,
+                    }
+                )
 
         if not rules and default_key_map:
             target_m = m_ids[-1]
@@ -129,24 +162,31 @@ def parse_merger_json_schema(schema_str, models_dict):
                     target_m = insp_m
                     break
             rule_name = f"Merger Recipe ({data.get('stages_summary', 'stages')}) => {target_m}"
-            rules.append({
-                "raw": rule_name,
-                "rhs": target_m,
-                "palette": remapped_palette,
-                "key_map": default_key_map,
-                "is_kitten_json": True,
-            })
+            rules.append(
+                {
+                    "raw": rule_name,
+                    "rhs": target_m,
+                    "palette": remapped_palette,
+                    "key_map": default_key_map,
+                    "is_kitten_json": True,
+                }
+            )
 
         return rules
     except Exception:
         return None
 
 
-def parse_donor_list(from_str, all_m_ids, target_m_id, lora_m_ids=None):
+def parse_donor_list(
+    from_str: str,
+    all_m_ids: list[str],
+    target_m_id: str,
+    lora_m_ids: set[str] | None = None,
+) -> list[str]:
     lora_set = lora_m_ids or set()
     if not from_str or not from_str.strip() or from_str.strip().lower() == "all":
         return [m for m in all_m_ids if m != target_m_id and m not in lora_set]
-    donors = []
+    donors: list[str] = []
     for tok in re.split(r"[,\s]+", from_str.strip()):
         m_id = normalize_model_ref(tok)
         if (
@@ -161,13 +201,13 @@ def parse_donor_list(from_str, all_m_ids, target_m_id, lora_m_ids=None):
 
 
 class ModelMergeInspector:
-    _last_cache_sig = None
-    _last_cache_data = None
-    _model_stats_cache = {}
+    _last_cache_sig: Any = None
+    _last_cache_data: dict[str, Any] | None = None
+    _model_stats_cache: dict[Any, dict[str, tuple[float | None, bool]]] = {}
     _cache_lock = threading.RLock()
 
     @classmethod
-    def INPUT_TYPES(cls):
+    def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
                 "diagnostics": ("BOOLEAN", {"default": True}),
@@ -180,14 +220,20 @@ class ModelMergeInspector:
                     ["lineage", "verify"],
                     {
                         "default": "lineage",
-                        "tooltip": "lineage: tracks changes from LHS parents to RHS child. verify: computes LHS tensor math and checks drift against RHS.",
+                        "tooltip": (
+                            "lineage: tracks changes from LHS parents to RHS child. "
+                            "verify: computes LHS tensor math and checks drift against RHS."
+                        ),
                     },
                 ),
                 "compare_schema": (
                     "STRING",
                     {
                         "default": "",
-                        "tooltip": "Comma-separated expressions (e.g. 'm1 + m2 = m3, m3 - m1 = m4'). Leave blank for no comparison.",
+                        "tooltip": (
+                            "Comma-separated expressions (e.g. 'm1 + m2 = m3, m3 - m1 = m4'). "
+                            "Leave blank for no comparison."
+                        ),
                     },
                 ),
                 "replace_zeros": (
@@ -201,7 +247,10 @@ class ModelMergeInspector:
                     ["fallback", "smart_average"],
                     {
                         "default": "fallback",
-                        "tooltip": "fallback: use first non-zero donor. smart_average: average all non-zero donors.",
+                        "tooltip": (
+                            "fallback: use first non-zero donor. "
+                            "smart_average: average all non-zero donors."
+                        ),
                     },
                 ),
                 "replace_zeros_from": (
@@ -234,16 +283,21 @@ class ModelMergeInspector:
                 "save_to_output": ("BOOLEAN", {"default": False}),
                 "filename_prefix": ("STRING", {"default": "model_merge_diff"}),
             },
-            "optional": DynamicModelInputs({
-                "merge_schema": (
-                    "STRING",
-                    {
-                        "forceInput": True,
-                        "tooltip": "Connect merge_schema from Anima Model Merger to automatically pass all models, stages, and lineage without noodling individual model wires.",
-                    },
-                ),
-                "model_1": ("MODEL",),
-            }),
+            "optional": DynamicModelInputs(
+                {
+                    "merge_schema": (
+                        "STRING",
+                        {
+                            "forceInput": True,
+                            "tooltip": (
+                                "Connect merge_schema from Anima Model Merger to automatically pass "
+                                "all models, stages, and lineage without noodling individual model wires."
+                            ),
+                        },
+                    ),
+                    "model_1": ("MODEL",),
+                }
+            ),
             "hidden": {
                 "unique_id": "UNIQUE_ID",
             },
@@ -257,48 +311,66 @@ class ModelMergeInspector:
 
     def _scan_models(
         self,
-        models_dict,
-        rules,
-        compare_mode,
-        change_threshold,
-        zero_threshold,
-        stage_recipes=None,
-        precomputed_stats=None,
-        precomputed_pair_diffs=None,
-        unique_id=None,
-        pbar=None,
-        ):
+        models_dict: dict[str, Any],
+        rules: list[dict[str, Any]],
+        compare_mode: str,
+        change_threshold: float,
+        zero_threshold: float,
+        overridden_m_ids: set[str] | None = None,
+        stage_recipes: list[dict[str, Any]] | None = None,
+        precomputed_stats: dict[str, dict[str, tuple[float | None, bool]]] | None = None,
+        precomputed_pair_diffs: dict[tuple[str, str], dict[str, float]] | None = None,
+        skipped_blocks_by_source: dict[str, set[int]] | None = None,
+        dora_pt_by_source: dict[str, dict[str, torch.Tensor]] | None = None,
+        dora_mg_by_source: dict[str, dict[str, torch.Tensor]] | None = None,
+        lora_strengths: dict[str, float] | None = None,
+        calc_dtype: torch.dtype | None = None,
+        unique_id: Any = None,
+        pbar: Any = None,
+    ) -> dict[str, Any]:
         device = comfy.model_management.get_torch_device()
+        eval_dtype = (
+            calc_dtype
+            if calc_dtype in (torch.float32, torch.float64, torch.bfloat16)
+            else torch.float32
+        )
         m_ids = list(models_dict.keys())
+        overridden_set = overridden_m_ids or set()
         lora_m_ids = {m for m in m_ids if getattr(models_dict[m], "_kitten_is_lora", False)}
-        virtual_m_ids = {m for m in m_ids if getattr(models_dict[m], "_kitten_is_virtual_stage", False)}
+        virtual_m_ids = {
+            m for m in m_ids if getattr(models_dict[m], "_kitten_is_virtual_stage", False)
+        }
         base_m_ids = [m for m in m_ids if m not in lora_m_ids and m not in virtual_m_ids]
         recipe_by_s_id = {ps["s_id"]: ps for ps in (stage_recipes or [])}
         pre_stats = precomputed_stats or {}
         pre_diffs = precomputed_pair_diffs or {}
+        skipped_map = skipped_blocks_by_source or {}
+        dora_pt_map = dora_pt_by_source or {}
+        dora_mg_map = dora_mg_by_source or {}
+        lora_str_map = lora_strengths or {}
 
-        raw_sds = {}
+        raw_sds: dict[str, dict[str, Any]] = {}
         for m in m_ids:
             mp = models_dict[m]
             if m in virtual_m_ids:
                 raw_sds[m] = {}
             elif m in lora_m_ids and hasattr(mp, "get_key_set"):
-                raw_sds[m] = {k: None for k in mp.get_key_set()}
+                raw_sds[m] = dict.fromkeys(mp.get_key_set())
             else:
                 raw_sds[m] = mp.model.state_dict()
 
-        clean_to_ref_key = {}
+        clean_to_ref_key: dict[str, str] = {}
         ref_pool = base_m_ids if base_m_ids else m_ids
         for m in ref_pool:
-            for k in raw_sds[m].keys():
+            for k in raw_sds[m]:
                 ck = strip_diffusion_prefix(k)
                 if ck not in clean_to_ref_key:
                     clean_to_ref_key[ck] = k
 
-        sds = {}
+        sds: dict[str, dict[str, Any]] = {}
         for m in m_ids:
             if m in lora_m_ids and clean_to_ref_key:
-                aligned = {}
+                aligned: dict[str, Any] = {}
                 for k, v in raw_sds[m].items():
                     ck = strip_diffusion_prefix(k)
                     aligned[clean_to_ref_key.get(ck, k)] = v
@@ -308,7 +380,7 @@ class ModelMergeInspector:
 
         key_sets = {m: set(sds[m].keys()) for m in m_ids}
 
-        base_union_keys = set()
+        base_union_keys: set[str] = set()
         for m in base_m_ids:
             base_union_keys |= key_sets[m]
 
@@ -318,10 +390,10 @@ class ModelMergeInspector:
                 union_keys |= key_sets[m]
 
         for vm in virtual_m_ids:
-            sds[vm] = {k: None for k in union_keys}
+            sds[vm] = dict.fromkeys(union_keys)
             key_sets[vm] = set(union_keys)
 
-        unmatched_lora_keys = {}
+        unmatched_lora_keys: dict[str, list[str]] = {}
         if base_m_ids:
             for m in lora_m_ids:
                 extra = sorted(key_sets[m] - base_union_keys, key=natural_sort_key)
@@ -330,7 +402,7 @@ class ModelMergeInspector:
 
         all_keys_list = sorted(union_keys, key=natural_sort_key)
 
-        tiers = {}
+        tiers: dict[str, int | None] = {}
         for m in m_ids:
             tiers[m], _ = detect_block_tier(key_sets[m])
 
@@ -339,16 +411,18 @@ class ModelMergeInspector:
             if tiers.get(vm) is None:
                 tiers[vm] = first_tier
 
-        tier_label = TIER_SPECS.get(first_tier, f"Custom ({first_tier} blocks)" if first_tier else "Unknown")
+        tier_label = TIER_SPECS.get(
+            first_tier, f"Custom ({first_tier} blocks)" if first_tier else "Unknown"
+        )
 
-        blocks_data = {}
-        key_records = []
+        blocks_data: dict[int, dict[str, Any]] = {}
+        key_records: list[dict[str, Any]] = []
         changed_key_count = 0
         unchanged_key_count = 0
-        zero_keys_per_model = {m: 0 for m in m_ids}
-        nan_keys = {m: [] for m in m_ids}
+        zero_keys_per_model = dict.fromkeys(m_ids, 0)
+        nan_keys: dict[str, list[str]] = {m: [] for m in m_ids}
 
-        missing_keys = {}
+        missing_keys: dict[str, list[str]] = {}
         if len(base_m_ids) > 1:
             for m in base_m_ids:
                 missing = sorted(base_union_keys - key_sets[m], key=natural_sort_key)
@@ -360,16 +434,22 @@ class ModelMergeInspector:
             for r in rules
         }
 
-        model_stat_maps = {}
-        for m in m_ids:
-            if m in virtual_m_ids:
-                continue
-            m_sig = (get_model_signature(models_dict[m]), getattr(models_dict[m], "_kitten_is_lora", False))
-            if m_sig not in ModelMergeInspector._model_stats_cache:
-                ModelMergeInspector._model_stats_cache[m_sig] = {}
-            model_stat_maps[m] = ModelMergeInspector._model_stats_cache[m_sig]
+        model_stat_maps: dict[str, dict[str, tuple[float | None, bool]]] = {}
+        with ModelMergeInspector._cache_lock:
+            for m in m_ids:
+                if m in virtual_m_ids:
+                    continue
+                m_sig = (
+                    get_model_signature(models_dict[m]),
+                    getattr(models_dict[m], "_kitten_is_lora", False),
+                )
+                if m_sig not in ModelMergeInspector._model_stats_cache:
+                    if len(ModelMergeInspector._model_stats_cache) >= MAX_MODEL_STATS_CACHE:
+                        oldest = next(iter(ModelMergeInspector._model_stats_cache))
+                        ModelMergeInspector._model_stats_cache.pop(oldest, None)
+                    ModelMergeInspector._model_stats_cache[m_sig] = {}
+                model_stat_maps[m] = ModelMergeInspector._model_stats_cache[m_sig]
 
-        skipped_empty = {}
         total_keys = max(1, len(all_keys_list))
 
         for k_idx, k in enumerate(all_keys_list):
@@ -388,58 +468,93 @@ class ModelMergeInspector:
             clean_k = strip_diffusion_prefix(k)
             _, b_idx, suffix = parse_key_for_block(k)
 
-            tensors = {}
-            calc_tensors = {}
+            tensors: dict[str, torch.Tensor | None] = {}
+            calc_tensors: dict[str, torch.Tensor | None] = {}
 
-            def get_calc_tensor(m_id):
-                if m_id in calc_tensors:
-                    return calc_tensors[m_id]
+            def get_dora_info(src_id: str, _k: str = k) -> tuple[torch.Tensor, float] | None:
+                d_scale = dora_mg_map.get(src_id, {}).get(_k)
+                if d_scale is None:
+                    d_scale = dora_pt_map.get(src_id, {}).get(_k)
+                if d_scale is None:
+                    mp_src = models_dict.get(src_id)
+                    if mp_src is not None and hasattr(mp_src, "get_dora_scale"):
+                        d_scale = mp_src.get_dora_scale(_k, mode="merge")
+                if d_scale is None:
+                    return None
+                mp_src = models_dict.get(src_id)
+                eff_str = float(
+                    lora_str_map.get(src_id, getattr(mp_src, "strength", 1.0) if mp_src else 1.0)
+                )
+                return d_scale, eff_str
+
+            def get_calc_tensor(
+                m_id: str,
+                _k: str = k,
+                _clean_k: str = clean_k,
+                _b_idx: int | None = b_idx,
+                _tensors: dict[str, torch.Tensor | None] = tensors,
+                _calc: dict[str, torch.Tensor | None] = calc_tensors,
+            ) -> torch.Tensor | None:
+                if m_id in _calc:
+                    return _calc[m_id]
+                if m_id not in models_dict:
+                    _calc[m_id] = None
+                    return None
                 if m_id in virtual_m_ids:
                     ps = recipe_by_s_id.get(m_id)
                     if ps is None:
-                        calc_tensors[m_id] = None
+                        _calc[m_id] = None
                         return None
-                    gt, _, _ = eval_single_key_stage_recipe(
-                        ps, k, clean_k, b_idx, get_calc_tensor, skipped_empty
+                    gt, _, _, _ = eval_single_key_stage_recipe(
+                        ps,
+                        _k,
+                        _clean_k,
+                        _b_idx,
+                        get_calc_tensor,
+                        skipped_map,
+                        get_dora_info_fn=get_dora_info,
                     )
-                    calc_tensors[m_id] = gt
+                    _calc[m_id] = gt
                     return gt
 
-                if m_id not in tensors:
-                    tensors[m_id] = (
-                        resolve_patched_tensor(models_dict[m_id], sds[m_id], k, device=device)
-                        if k in sds[m_id]
+                if m_id not in _tensors:
+                    _tensors[m_id] = (
+                        resolve_patched_tensor(models_dict[m_id], sds[m_id], _k, device=device)
+                        if _k in sds[m_id]
                         else None
                     )
-                base_t = tensors[m_id]
+                base_t = _tensors[m_id]
                 if base_t is None:
-                    calc_tensors[m_id] = None
+                    _calc[m_id] = None
                     return None
                 gt = (
                     base_t
-                    if (base_t.device == device and base_t.dtype == torch.float32)
-                    else base_t.detach().to(device=device, dtype=torch.float32)
+                    if (base_t.device == device and base_t.dtype == eval_dtype)
+                    else base_t.detach().to(device=device, dtype=eval_dtype)
                 )
-                calc_tensors[m_id] = gt
+                _calc[m_id] = gt
                 return gt
 
-            weights = {}
-            zero_in = []
+            weights: dict[str, float | None] = {}
+            zero_in: list[str] = []
 
             for m in m_ids:
+                can_use_pre = m not in overridden_set
                 s_id_attr = getattr(models_dict[m], "_kitten_stage_id", None) or m
                 src_id_attr = getattr(models_dict[m], "_kitten_source_id", None) or m
-                if s_id_attr in pre_stats and k in pre_stats[s_id_attr]:
+                if can_use_pre and s_id_attr in pre_stats and k in pre_stats[s_id_attr]:
                     w, has_nan = pre_stats[s_id_attr][k]
                     if m not in virtual_m_ids and m in model_stat_maps:
                         model_stat_maps[m][k] = (w, has_nan)
-                elif src_id_attr in pre_stats and k in pre_stats[src_id_attr]:
+                elif can_use_pre and src_id_attr in pre_stats and k in pre_stats[src_id_attr]:
                     w, has_nan = pre_stats[src_id_attr][k]
                     if m not in virtual_m_ids and m in model_stat_maps:
                         model_stat_maps[m][k] = (w, has_nan)
                 elif m in virtual_m_ids:
                     gt = get_calc_tensor(m)
-                    w, has_nan = inspect_tensor_stats(gt, device=device) if gt is not None else (None, False)
+                    w, has_nan = (
+                        inspect_tensor_stats(gt, device=device) if gt is not None else (None, False)
+                    )
                 elif k in sds[m]:
                     stat_cache = model_stat_maps[m]
                     if k in stat_cache:
@@ -458,12 +573,15 @@ class ModelMergeInspector:
                     zero_keys_per_model[m] += 1
                     zero_in.append(m)
 
-            rule_diffs = {}
-            is_changed = False
+            rule_diffs: dict[str, float] = {}
+            is_lineage_changed = False
+            is_verify_drifted = False
 
             for r in rules:
                 raw_r = r["raw"]
                 rhs_m = r["rhs"]
+                if rhs_m not in models_dict:
+                    continue
                 rhs_stage_id = getattr(models_dict.get(rhs_m), "_kitten_stage_id", None) or rhs_m
 
                 if r.get("is_kitten_json"):
@@ -479,14 +597,22 @@ class ModelMergeInspector:
                 for coeff, lhs_m in lhs_pairs:
                     if abs(coeff) <= 1e-9 or (lhs_m in lora_m_ids and rhs_m not in lora_m_ids):
                         continue
-                    lhs_mp = models_dict.get(lhs_m)
+                    if lhs_m not in models_dict:
+                        continue
+                    lhs_mp = models_dict[lhs_m]
                     lhs_src_id = (
                         getattr(lhs_mp, "_kitten_stage_id", None)
                         or getattr(lhs_mp, "_kitten_source_id", None)
                         or lhs_m
                     )
                     pair_key = (lhs_src_id, rhs_stage_id)
-                    if pair_key in pre_diffs and k in pre_diffs[pair_key]:
+                    can_use_pair_pre = (
+                        lhs_m not in overridden_set
+                        and rhs_m not in overridden_set
+                        and pair_key in pre_diffs
+                        and k in pre_diffs[pair_key]
+                    )
+                    if can_use_pair_pre:
                         d = pre_diffs[pair_key][k]
                         parent_max_diff = max(parent_max_diff, d)
                         has_parent = True
@@ -499,13 +625,13 @@ class ModelMergeInspector:
                             has_parent = True
 
                 if has_parent and parent_max_diff >= change_threshold:
-                    is_changed = True
+                    is_lineage_changed = True
 
                 if compare_mode == "verify":
                     t_rhs = get_calc_tensor(rhs_m)
                     if t_rhs is None or not t_rhs.is_floating_point():
                         continue
-                    expected = None
+                    expected: torch.Tensor | None = None
                     valid_verify = True
                     for coeff, lhs_m in lhs_pairs:
                         if abs(coeff) <= 1e-9:
@@ -531,16 +657,17 @@ class ModelMergeInspector:
                         st["drift_max"] = max(st["drift_max"], r_diff)
                         if r_diff >= change_threshold:
                             st["changed_keys"] += 1
-                else:
-                    if has_parent:
-                        rule_diffs[raw_r] = parent_max_diff
-                        st = rule_stats[raw_r]
-                        st["compared"] += 1
-                        st["drift_sum"] += parent_max_diff
-                        st["drift_max"] = max(st["drift_max"], parent_max_diff)
-                        if parent_max_diff >= change_threshold:
-                            st["changed_keys"] += 1
+                            is_verify_drifted = True
+                elif has_parent:
+                    rule_diffs[raw_r] = parent_max_diff
+                    st = rule_stats[raw_r]
+                    st["compared"] += 1
+                    st["drift_sum"] += parent_max_diff
+                    st["drift_max"] = max(st["drift_max"], parent_max_diff)
+                    if parent_max_diff >= change_threshold:
+                        st["changed_keys"] += 1
 
+            is_changed = is_verify_drifted if compare_mode == "verify" else is_lineage_changed
             if is_changed:
                 changed_key_count += 1
             else:
@@ -558,7 +685,8 @@ class ModelMergeInspector:
                 "weights": weights,
                 "rule_diffs": rule_diffs,
                 "changed": is_changed,
-                "zero_any": len(zero_in) > 0,
+                "lineage_changed": is_lineage_changed,
+                "zero_any": bool(zero_in),
                 "zero_in": zero_in,
             }
             key_records.append(rec)
@@ -570,12 +698,15 @@ class ModelMergeInspector:
                         "proj": {m: [] for m in m_ids},
                         "gate": {m: [] for m in m_ids},
                         "changed_keys": 0,
+                        "lineage_changed_keys": 0,
                         "records": [],
                     },
                 )
                 b_entry["records"].append(rec)
                 if is_changed:
                     b_entry["changed_keys"] += 1
+                if is_lineage_changed:
+                    b_entry["lineage_changed_keys"] += 1
 
                 for m in m_ids:
                     if m in lora_m_ids:
@@ -612,13 +743,13 @@ class ModelMergeInspector:
 
     def _solve_zeros(
         self,
-        models_dict,
-        data,
-        replace_zeros,
-        replace_zeros_mode,
-        replace_zeros_from,
-        zero_blocks_list,
-    ):
+        models_dict: dict[str, Any],
+        data: dict[str, Any],
+        replace_zeros: str,
+        replace_zeros_mode: str,
+        replace_zeros_from: str,
+        zero_blocks_list: dict[str, list[int]],
+    ) -> tuple[dict[str, Any], list[str]]:
         m_ids = data["m_ids"]
         lora_m_ids = data.get("lora_m_ids", set())
         if replace_zeros == "none" or len(m_ids) < 2:
@@ -636,23 +767,29 @@ class ModelMergeInspector:
             )
             for m in m_ids
         }
-        repaired_models = {}
-        repair_logs = []
+        repaired_models: dict[str, Any] = {}
+        repair_logs: list[str] = []
 
         for m in m_ids:
             if m in lora_m_ids or getattr(models_dict[m], "_kitten_is_virtual_stage", False):
                 repaired_models[m] = (
-                    None if getattr(models_dict[m], "_kitten_is_virtual_stage", False) else models_dict[m]
+                    None
+                    if getattr(models_dict[m], "_kitten_is_virtual_stage", False)
+                    else models_dict[m]
                 )
                 continue
 
             donors = parse_donor_list(replace_zeros_from, m_ids, m, lora_m_ids=lora_m_ids)
-            donors = [d for d in donors if not getattr(models_dict.get(d), "_kitten_is_virtual_stage", False)]
+            donors = [
+                d
+                for d in donors
+                if not getattr(models_dict.get(d), "_kitten_is_virtual_stage", False)
+            ]
             if not donors:
                 repaired_models[m] = models_dict[m]
                 continue
 
-            keys_to_repair = []
+            keys_to_repair: list[tuple[str, list[str]]] = []
             if replace_zeros == "blocks":
                 muted_blocks = set(zero_blocks_list.get(m, []))
                 if not muted_blocks:
@@ -667,7 +804,11 @@ class ModelMergeInspector:
             elif replace_zeros == "keys":
                 for rec in data["key_records"]:
                     if m in rec["zero_in"]:
-                        active_donors = [d for d in donors if d not in rec["zero_in"] and rec["weights"].get(d) is not None]
+                        active_donors = [
+                            d
+                            for d in donors
+                            if d not in rec["zero_in"] and rec["weights"].get(d) is not None
+                        ]
                         if active_donors:
                             keys_to_repair.append((rec["key"], active_donors))
 
@@ -675,16 +816,33 @@ class ModelMergeInspector:
                 repaired_models[m] = models_dict[m]
                 continue
 
-            cloned_mp = models_dict[m].clone()
+            orig_mp = models_dict[m]
+            cloned_mp = orig_mp.clone()
+            forced_dt = getattr(orig_mp, "_kitten_forced_dtype", None)
+            if forced_dt is not None:
+                cloned_mp._kitten_forced_dtype = forced_dt
+            if getattr(orig_mp, "_kitten_merged", False):
+                cloned_mp._kitten_merged = True
+
             patched_count = 0
 
             for key, valid_donors in keys_to_repair:
                 if key not in sds[m]:
                     continue
-                base_dtype = sds[m][key].dtype
-                chosen_donors = valid_donors[:1] if replace_zeros_mode == "fallback" else valid_donors
 
-                donor_tensors = []
+                if forced_dt is not None:
+                    target_dtype = forced_dt
+                elif getattr(orig_mp, "_kitten_merged", False):
+                    existing_t = resolve_patched_tensor(orig_mp, sds[m], key, device="cpu")
+                    target_dtype = existing_t.dtype if existing_t is not None else sds[m][key].dtype
+                else:
+                    target_dtype = sds[m][key].dtype
+
+                chosen_donors = (
+                    valid_donors[:1] if replace_zeros_mode == "fallback" else valid_donors
+                )
+
+                donor_tensors: list[torch.Tensor] = []
                 for d_id in chosen_donors:
                     dt = resolve_patched_tensor(models_dict[d_id], sds[d_id], key, device=device)
                     if dt is not None and dt.shape == sds[m][key].shape:
@@ -693,51 +851,56 @@ class ModelMergeInspector:
                 if not donor_tensors:
                     continue
 
-                if len(donor_tensors) == 1:
-                    rep_t = donor_tensors[0]
-                else:
-                    rep_t = torch.stack(donor_tensors, dim=0).mean(dim=0)
+                rep_t = (
+                    donor_tensors[0]
+                    if len(donor_tensors) == 1
+                    else torch.stack(donor_tensors, dim=0).mean(dim=0)
+                )
 
-                rep_cpu = rep_t.to(device="cpu", dtype=base_dtype).contiguous()
+                rep_cpu = rep_t.to(device="cpu", dtype=target_dtype).contiguous()
                 cloned_mp.patches.pop(key, None)
-                cloned_mp.add_patches({key: ("diff", (rep_cpu,))}, strength_patch=1.0, strength_model=0.0)
+                cloned_mp.add_patches(
+                    {key: ("diff", (rep_cpu,))}, strength_patch=1.0, strength_model=0.0
+                )
                 patched_count += 1
 
             repaired_models[m] = cloned_mp
             if patched_count > 0:
                 donor_str = ", ".join(donors)
                 repair_logs.append(
-                    f"[SOLVE ZEROES] {m}: Repaired {patched_count} keys (scope={replace_zeros}, mode={replace_zeros_mode}, from=[{donor_str}])."
+                    f"[SOLVE ZEROES] {m}: Repaired {patched_count} keys "
+                    f"(scope={replace_zeros}, mode={replace_zeros_mode}, from=[{donor_str}])."
                 )
 
         return repaired_models, repair_logs
 
     def inspect_models(
         self,
-        diagnostics=True,
-        summary=True,
-        changed_blocks=False,
-        changed_keys=False,
-        zeroed_keys=False,
-        all_keys=False,
-        compare_mode="lineage",
-        compare_schema="",
-        replace_zeros="none",
-        replace_zeros_mode="fallback",
-        replace_zeros_from="all",
-        change_threshold=0.001,
-        zero_threshold=0.001,
-        save_to_output=False,
-        filename_prefix="model_merge_diff",
-        merge_schema=None,
-        unique_id=None,
-        **kwargs,
-    ):
+        diagnostics: bool = True,
+        summary: bool = True,
+        changed_blocks: bool = False,
+        changed_keys: bool = False,
+        zeroed_keys: bool = False,
+        all_keys: bool = False,
+        compare_mode: str = "lineage",
+        compare_schema: str = "",
+        replace_zeros: str = "none",
+        replace_zeros_mode: str = "fallback",
+        replace_zeros_from: str = "all",
+        change_threshold: float = 0.001,
+        zero_threshold: float = 0.001,
+        save_to_output: bool = False,
+        filename_prefix: str = "model_merge_diff",
+        merge_schema: Any = None,
+        unique_id: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         t_start_total = time.perf_counter()
-        timings = {}
+        timings: dict[str, float] = {}
         pbar = comfy.utils.ProgressBar(100)
-        models_dict = {}
-        alias_map = {}
+        models_dict: dict[str, Any] = {}
+        alias_map: dict[str, str] = {}
+        overridden_m_ids: set[str] = set()
         using_bundled_schema = False
 
         bundled_list = getattr(merge_schema, "_kitten_bundled_models", None)
@@ -751,6 +914,8 @@ class ModelMergeInspector:
             mp = kwargs.get(f"model_{i}")
             if mp is not None:
                 m_slot = f"m{i}"
+                if using_bundled_schema:
+                    overridden_m_ids.add(m_slot)
                 models_dict[m_slot] = mp
                 st_id = getattr(mp, "_kitten_stage_id", None)
                 src_id = getattr(mp, "_kitten_source_id", None)
@@ -760,7 +925,10 @@ class ModelMergeInspector:
                     alias_map[src_id] = m_slot
 
         if not models_dict:
-            empty_msg = "No models connected. Connect merge_schema from Anima Model Merger or connect at least model_1."
+            empty_msg = (
+                "No models connected. Connect merge_schema from Anima Model Merger "
+                "or connect at least model_1."
+            )
             return {
                 "ui": {"sections": [{"HEADER": empty_msg}], "report_text": [empty_msg]},
                 "result": (empty_msg,) + (None,) * MAX_INSPECTOR_OUTPUTS,
@@ -769,7 +937,7 @@ class ModelMergeInspector:
         m_ids = list(models_dict.keys())
         valid_refs = set(m_ids) | set(alias_map.keys())
 
-        # If the user typed a manual compare_schema, prioritize it over merge_schema's auto-rules!
+        # Prioritize manual compare_schema over merge_schema's auto-rules
         if compare_schema and compare_schema.strip():
             effective_schema = compare_schema.strip()
             raw_rules = parse_compare_schema(effective_schema, valid_refs)
@@ -784,11 +952,16 @@ class ModelMergeInspector:
         elif merge_schema and str(merge_schema).strip():
             effective_schema = str(merge_schema).strip()
             json_rules = parse_merger_json_schema(effective_schema, models_dict)
-            rules = json_rules if json_rules is not None else parse_compare_schema(effective_schema, valid_refs)
+            rules = (
+                json_rules
+                if json_rules is not None
+                else parse_compare_schema(effective_schema, valid_refs)
+            )
         else:
             effective_schema = ""
             rules = []
 
+        calc_dtype = getattr(merge_schema, "_kitten_calc_dtype", None)
         sig = (
             tuple(
                 (
@@ -799,6 +972,8 @@ class ModelMergeInspector:
                 )
                 for m in m_ids
             ),
+            tuple(sorted(overridden_m_ids)),
+            str(calc_dtype),
             compare_mode,
             effective_schema.strip(),
             round(change_threshold, 6),
@@ -809,6 +984,10 @@ class ModelMergeInspector:
         stage_recipes = getattr(merge_schema, "_kitten_stage_recipes", None)
         precomputed_stats = getattr(merge_schema, "_kitten_precomputed_stats", None)
         precomputed_pair_diffs = getattr(merge_schema, "_kitten_precomputed_pair_diffs", None)
+        skipped_blocks_by_source = getattr(merge_schema, "_kitten_skipped_blocks_by_source", None)
+        dora_pt_by_source = getattr(merge_schema, "_kitten_dora_pt_by_source", None)
+        dora_mg_by_source = getattr(merge_schema, "_kitten_dora_mg_by_source", None)
+        lora_strengths = getattr(merge_schema, "_kitten_lora_strengths", None)
 
         with ModelMergeInspector._cache_lock:
             cached_data = (
@@ -828,9 +1007,15 @@ class ModelMergeInspector:
                 compare_mode,
                 change_threshold,
                 zero_threshold,
+                overridden_m_ids=overridden_m_ids,
                 stage_recipes=stage_recipes,
                 precomputed_stats=precomputed_stats,
                 precomputed_pair_diffs=precomputed_pair_diffs,
+                skipped_blocks_by_source=skipped_blocks_by_source,
+                dora_pt_by_source=dora_pt_by_source,
+                dora_mg_by_source=dora_mg_by_source,
+                lora_strengths=lora_strengths,
+                calc_dtype=calc_dtype,
                 unique_id=unique_id,
                 pbar=pbar,
             )
@@ -844,7 +1029,9 @@ class ModelMergeInspector:
         key_records = data["key_records"]
         zk = data["zero_keys_per_model"]
 
-        def avg_or_zero(vals, gates, is_lora=False):
+        def avg_or_zero(
+            vals: list[float], gates: list[float], is_lora: bool = False
+        ) -> tuple[float | None, bool]:
             if is_lora:
                 if not vals or max(vals) <= zero_threshold:
                     return 0.0, True
@@ -855,12 +1042,12 @@ class ModelMergeInspector:
                 return 0.0, True
             return sum(vals) / len(vals), False
 
-        zero_blocks_list = {m: [] for m in m_ids}
-        diluted_blocks = []
+        zero_blocks_list: dict[str, list[int]] = {m: [] for m in m_ids}
+        diluted_blocks: list[tuple[int, str, list[str], str]] = []
 
         for b_idx in sorted(blocks_data.keys()):
             bd = blocks_data[b_idx]
-            muted_map = {}
+            muted_map: dict[str, bool] = {}
             for m in m_ids:
                 is_lora = m in lora_m_ids
                 _, muted = avg_or_zero(bd["proj"][m], bd["gate"][m], is_lora=is_lora)
@@ -872,16 +1059,22 @@ class ModelMergeInspector:
                 rhs_m = r["rhs"]
                 rhs_is_lora = rhs_m in lora_m_ids
                 if r.get("is_kitten_json"):
-                    lhs_m_ids = []
+                    lhs_m_ids: list[str] = []
                     for rec in bd["records"]:
                         p_idx = r["key_map"].get(rec["key"])
                         if p_idx is not None and p_idx < len(r["palette"]):
                             for m_id in r["palette"][p_idx]:
-                                if m_id in m_ids and (rhs_is_lora or m_id not in lora_m_ids) and m_id not in lhs_m_ids:
+                                if (
+                                    m_id in m_ids
+                                    and (rhs_is_lora or m_id not in lora_m_ids)
+                                    and m_id not in lhs_m_ids
+                                ):
                                     lhs_m_ids.append(m_id)
                 else:
-                    lhs_m_ids = [lhs_m for _, lhs_m in r["lhs"] if (rhs_is_lora or lhs_m not in lora_m_ids)]
-                if len(lhs_m_ids) >= 2 and bd["changed_keys"] > 0:
+                    lhs_m_ids = [
+                        lhs_m for _, lhs_m in r["lhs"] if (rhs_is_lora or lhs_m not in lora_m_ids)
+                    ]
+                if len(lhs_m_ids) >= 2 and bd.get("lineage_changed_keys", bd["changed_keys"]) > 0:
                     muted_parents = [m for m in lhs_m_ids if muted_map.get(m, False)]
                     active_parents = [m for m in lhs_m_ids if not muted_map.get(m, True)]
                     if muted_parents and active_parents:
@@ -889,7 +1082,9 @@ class ModelMergeInspector:
 
         t_phase = time.perf_counter()
         if replace_zeros != "none":
-            send_kitten_progress(unique_id, "Step 2/3: Solving Zeroes", f"Mode: {replace_zeros_mode}", 85, 100)
+            send_kitten_progress(
+                unique_id, "Step 2/3: Solving Zeroes", f"Mode: {replace_zeros_mode}", 85, 100
+            )
         repaired_models, repair_logs = self._solve_zeros(
             models_dict,
             data,
@@ -900,7 +1095,9 @@ class ModelMergeInspector:
         )
         timings["Solve Zeroes"] = time.perf_counter() - t_phase
         t_phase = time.perf_counter()
-        send_kitten_progress(unique_id, "Step 3/3: Formatting Report", "Building diagnostics & sections", 92, 100)
+        send_kitten_progress(
+            unique_id, "Step 3/3: Formatting Report", "Building diagnostics & sections", 92, 100
+        )
         pbar.update_absolute(92, 100)
 
         sec_diag = ["=== DIAGNOSTICS & MERGE HEALTH ==="]
@@ -911,7 +1108,8 @@ class ModelMergeInspector:
             if bad_list:
                 issues_found += 1
                 sec_diag.append(
-                    f"[CRITICAL] {m} contains {len(bad_list)} corrupted (NaN/Inf) tensors! First: {bad_list[0]}"
+                    f"[CRITICAL] {m} contains {len(bad_list)} corrupted (NaN/Inf) tensors! "
+                    f"First: {bad_list[0]}"
                 )
 
         base_tiers = {m: data["tiers"][m] for m in data.get("base_m_ids", m_ids)}
@@ -922,12 +1120,16 @@ class ModelMergeInspector:
 
         for m, miss_list in data["missing_keys"].items():
             issues_found += 1
-            sec_diag.append(f"[WARNING] {m} is missing {len(miss_list)} keys present in other models (e.g. {miss_list[0]}).")
+            sec_diag.append(
+                f"[WARNING] {m} is missing {len(miss_list)} keys present in other models "
+                f"(e.g. {miss_list[0]})."
+            )
 
         for m, extra_lora_list in data.get("unmatched_lora_keys", {}).items():
             issues_found += 1
             sec_diag.append(
-                f"[WARNING] LoRA {m} contains {len(extra_lora_list)} keys not present in base models (first: {extra_lora_list[0]})."
+                f"[WARNING] LoRA {m} contains {len(extra_lora_list)} keys not present in base "
+                f"models (first: {extra_lora_list[0]})."
             )
 
         for m in m_ids:
@@ -936,7 +1138,9 @@ class ModelMergeInspector:
                 issues_found += 1
                 blk_str = ", ".join(f"{b:02d}" for b in z_list)
                 if m in lora_m_ids:
-                    sec_diag.append(f"[INFO] {m} (LoRA) has {len(z_list)} zero/unpopulated blocks: [{blk_str}]")
+                    sec_diag.append(
+                        f"[INFO] {m} (LoRA) has {len(z_list)} zero/unpopulated blocks: [{blk_str}]"
+                    )
                 else:
                     sec_diag.append(f"[INFO] {m} has {len(z_list)} zeroed-out blocks: [{blk_str}]")
 
@@ -945,7 +1149,8 @@ class ModelMergeInspector:
             blk_nums = ", ".join(sorted({f"{b[0]:02d}" for b in diluted_blocks}))
             sec_diag.append(
                 f"[WARNING] ZERO-BLOCK MERGE DETECTED on blocks: [{blk_nums}]\n"
-                f"          A zeroed block was combined with an active block in your schema, diluting trained weights!"
+                "          A zeroed block was combined with an active block in your schema, "
+                "diluting trained weights!"
             )
 
         if rules:
@@ -956,43 +1161,50 @@ class ModelMergeInspector:
                 if compare_mode == "verify":
                     status_tag = "PASS" if st["changed_keys"] == 0 else "DRIFT"
                     sec_diag.append(
-                        f"[VERIFY:{status_tag}] '{raw_r}' -> {st['changed_keys']}/{st['compared']} keys drifted >= {change_threshold} "
+                        f"[VERIFY:{status_tag}] '{raw_r}' -> {st['changed_keys']}/{st['compared']} "
+                        f"keys drifted >= {change_threshold} "
                         f"(mean diff: {mean_d:.4f}, max diff: {st['drift_max']:.4f})"
                     )
                 else:
                     sec_diag.append(
-                        f"[LINEAGE] '{raw_r}' -> {st['changed_keys']}/{st['compared']} keys changed >= {change_threshold} "
+                        f"[LINEAGE] '{raw_r}' -> {st['changed_keys']}/{st['compared']} "
+                        f"keys changed >= {change_threshold} "
                         f"(mean diff: {mean_d:.4f}, max diff: {st['drift_max']:.4f})"
                     )
         elif compare_schema.strip():
             sec_diag.append(
-                f"[WARNING] Could not parse compare_schema '{compare_schema}'. Use format like 'm1 + m2 = m3'."
+                f"[WARNING] Could not parse compare_schema '{compare_schema}'. "
+                "Use format like 'm1 + m2 = m3'."
             )
 
-        for log_line in repair_logs:
-            sec_diag.append(log_line)
+        sec_diag.extend(repair_logs)
 
         if issues_found == 0 and not repair_logs:
-            sec_diag.append("[OK] All connected models have matching keys, active blocks, and zero NaN/Inf corruption.")
+            sec_diag.append(
+                "[OK] All connected models have matching keys, active blocks, "
+                "and zero NaN/Inf corruption."
+            )
 
-        has_comparison = len(rules) > 0
+        has_comparison = bool(rules)
+        changed_tag = "DRIFT" if compare_mode == "verify" else "CHANGED"
+        same_tag = "PASS" if compare_mode == "verify" else "SAME"
 
-        def format_weights_inline(w_map):
+        def format_weights_inline(w_map: dict[str, float | None]) -> str:
             return " | ".join(f"{m}: {fmt_val(w_map.get(m), zero_threshold):>6}" for m in m_ids)
 
-        def format_key_line(rec, show_status=True):
+        def format_key_line(rec: dict[str, Any], show_status: bool = True) -> str:
             w_str = format_weights_inline(rec["weights"])
-            tags = []
+            tags: list[str] = []
             if show_status and has_comparison:
-                tags.append("CHANGED" if rec["changed"] else "SAME")
+                tags.append(changed_tag if rec["changed"] else same_tag)
             if rec["zero_any"]:
                 tags.append(f"=0 in {','.join(rec['zero_in'])}")
             tag_str = f"  [{', '.join(tags)}]" if tags else ""
             return f"{rec['key']}  -->  {w_str}{tag_str}"
 
-        def format_block_line(b_idx, bd):
-            eff_map = {}
-            muted_list = []
+        def format_block_line(b_idx: int, bd: dict[str, Any]) -> str:
+            eff_map: dict[str, float | None] = {}
+            muted_list: list[str] = []
             for m in m_ids:
                 is_lora = m in lora_m_ids
                 eff, muted = avg_or_zero(bd["proj"][m], bd["gate"][m], is_lora=is_lora)
@@ -1001,9 +1213,9 @@ class ModelMergeInspector:
                     muted_list.append(f"{m}=0")
 
             w_str = format_weights_inline(eff_map)
-            tags = []
+            tags: list[str] = []
             if has_comparison:
-                tags.append("CHANGED" if bd["changed_keys"] > 0 else "SAME")
+                tags.append(changed_tag if bd["changed_keys"] > 0 else same_tag)
             if muted_list:
                 tags.extend(muted_list)
             tag_str = f"  [{', '.join(tags)}]" if tags else ""
@@ -1015,7 +1227,9 @@ class ModelMergeInspector:
 
         sec_changed_blocks = ["=== CHANGED BLOCKS & KEYS ==="]
         if not has_comparison:
-            sec_changed_blocks.append("No compare_schema specified. Enter a schema (e.g. 'm1 + m2 = m3') to track changes.")
+            sec_changed_blocks.append(
+                "No compare_schema specified. Enter a schema (e.g. 'm1 + m2 = m3') to track changes."
+            )
         else:
             any_changed_block = False
             for b_idx in sorted(blocks_data.keys()):
@@ -1032,22 +1246,28 @@ class ModelMergeInspector:
             non_block_changed = [r for r in key_records if r["block"] is None and r["changed"]]
             if non_block_changed:
                 any_changed_block = True
-                sec_changed_blocks.append("Non-Block Layers (llm_adapter / embedders / final_layer):")
+                sec_changed_blocks.append(
+                    "Non-Block Layers (llm_adapter / embedders / final_layer):"
+                )
                 for rec in non_block_changed:
                     sec_changed_blocks.append("    " + format_key_line(rec, show_status=False))
             if not any_changed_block:
-                sec_changed_blocks.append(f"No blocks or keys changed by >= {change_threshold}.")
+                verb = "drifted" if compare_mode == "verify" else "changed"
+                sec_changed_blocks.append(f"No blocks or keys {verb} by >= {change_threshold}.")
 
         sec_changed_keys = ["=== CHANGED KEYS ==="]
         if not has_comparison:
-            sec_changed_keys.append("No compare_schema specified. Enter a schema (e.g. 'm1 + m2 = m3') to track changes.")
+            sec_changed_keys.append(
+                "No compare_schema specified. Enter a schema (e.g. 'm1 + m2 = m3') to track changes."
+            )
         else:
             changed_recs = [r for r in key_records if r["changed"]]
             if changed_recs:
                 for rec in changed_recs:
                     sec_changed_keys.append(format_key_line(rec, show_status=False))
             else:
-                sec_changed_keys.append(f"No individual keys changed by >= {change_threshold}.")
+                verb = "drifted" if compare_mode == "verify" else "changed"
+                sec_changed_keys.append(f"No individual keys {verb} by >= {change_threshold}.")
 
         sec_zero_keys = ["=== ZEROED KEYS ==="]
         zero_recs = [r for r in key_records if r["zero_any"]]
@@ -1061,7 +1281,7 @@ class ModelMergeInspector:
         for rec in key_records:
             sec_all_keys.append(format_key_line(rec, show_status=True))
 
-        conn_labels = []
+        conn_labels: list[str] = []
         for m in m_ids:
             disp = getattr(models_dict[m], "_kitten_display_name", None)
             if m in lora_m_ids:
@@ -1070,21 +1290,26 @@ class ModelMergeInspector:
                 conn_labels.append(f"{m} ({disp})" if disp and disp != m else m)
 
         zb_str = " | ".join(
-            f"{m}: {len(zero_blocks_list[m])}{' (LoRA)' if m in lora_m_ids else ''}"
-            for m in m_ids
+            f"{m}: {len(zero_blocks_list[m])}{' (LoRA)' if m in lora_m_ids else ''}" for m in m_ids
         )
         zk_str = ", ".join(f"{m}: {zk[m]}" for m in m_ids)
         zero_summary_line = f"Zeroed Blocks: {zb_str}  (Zeroed Keys -> {zk_str})"
 
         if has_comparison:
-            change_line = f"Key Changes ({compare_mode}) : {data['changed_key_count']} changed | {data['unchanged_key_count']} unchanged"
+            change_verb = "drifted" if compare_mode == "verify" else "changed"
+            unchanged_verb = "passed" if compare_mode == "verify" else "unchanged"
+            change_line = (
+                f"Key Changes ({compare_mode}) : {data['changed_key_count']} {change_verb} | "
+                f"{data['unchanged_key_count']} {unchanged_verb}"
+            )
         else:
             change_line = "Key Changes  : Comparison disabled (compare_schema is blank)"
 
         sections_dict = {
             "HEADER": "\n".join(
                 [
-                    f"Architecture : {data['tier_label']} | Connected: {', '.join(conn_labels)} | Total Keys: {data['total_keys']}",
+                    f"Architecture : {data['tier_label']} | Connected: {', '.join(conn_labels)} | "
+                    f"Total Keys: {data['total_keys']}",
                     change_line,
                     zero_summary_line,
                     "=" * 72,
@@ -1121,26 +1346,26 @@ class ModelMergeInspector:
             out_dir = folder_paths.get_output_directory()
             os.makedirs(out_dir, exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            clean_prefix = re.sub(r"[^\w\-_]", "_", str(filename_prefix))[:50]
-            if not clean_prefix:
-                clean_prefix = "model_merge_diff"
+            clean_prefix = re.sub(r"[^\w\-_]", "_", str(filename_prefix))[:50] or "model_merge_diff"
             out_path = os.path.join(out_dir, f"{clean_prefix}_{timestamp}.txt")
             with open(out_path, "w", encoding="utf-8") as f:
                 f.write(final_report + "\n")
 
         if using_bundled_schema:
-            slot_order = getattr(merge_schema, "_kitten_output_slot_order", None) or m_ids
+            slot_order = list(getattr(merge_schema, "_kitten_output_slot_order", None) or m_ids)
+            for extra_m in sorted(overridden_m_ids, key=natural_sort_key):
+                if extra_m not in slot_order:
+                    slot_order.append(extra_m)
             fallback_mps = getattr(merge_schema, "_kitten_passthrough_models", None) or {}
             ordered_out = [
-                repaired_models.get(slot_id, fallback_mps.get(slot_id, None))
-                for slot_id in slot_order
+                repaired_models.get(slot_id, fallback_mps.get(slot_id)) for slot_id in slot_order
             ]
             while len(ordered_out) < MAX_INSPECTOR_OUTPUTS:
                 ordered_out.append(None)
             model_outputs = tuple(ordered_out[:MAX_INSPECTOR_OUTPUTS])
         else:
             model_outputs = tuple(
-                repaired_models.get(f"m{i}", None) for i in range(1, MAX_INSPECTOR_OUTPUTS + 1)
+                repaired_models.get(f"m{i}") for i in range(1, MAX_INSPECTOR_OUTPUTS + 1)
             )
 
         timings["Format Report"] = time.perf_counter() - t_phase

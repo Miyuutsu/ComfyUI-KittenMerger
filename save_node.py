@@ -1,14 +1,16 @@
+import contextlib
 import json
 import math
 import os
 import time
 from datetime import UTC, datetime
-import torch
-from safetensors.torch import save_file
+from typing import Any
 
 import comfy.model_management
 import comfy.utils
 import folder_paths
+import torch
+from safetensors.torch import save_file
 
 from .loader_nodes import DTYPE_MAP
 from .utils import (
@@ -21,33 +23,45 @@ from .utils import (
 )
 
 
-def _get_kronecker_factor(dim, max_factor=8):
+def _get_kronecker_factor(dim: int, max_factor: int = 8) -> int:
     for f in range(min(dim, max_factor), 1, -1):
         if dim % f == 0:
             return f
     return 1
 
 
-def _normalize_kohya_lora_prefix(full_weight_key):
-    base = full_weight_key[:-7] if full_weight_key.endswith(".weight") else full_weight_key
+def _normalize_kohya_lora_prefix(full_key: str) -> tuple[str, bool]:
+    is_bias = full_key.endswith(".bias")
+    if is_bias:
+        base = full_key[:-5]
+    elif full_key.endswith(".weight"):
+        base = full_key[:-7]
+    else:
+        base = full_key
+
     for prefix in ("model.diffusion_model.", "diffusion_model.", "net."):
         if base.startswith(prefix):
-            base = base[len(prefix):]
+            base = base[len(prefix) :]
             break
+
     if base.startswith("lora_unet_"):
-        return base
-    return f"lora_unet_{base.replace('.', '_')}"
+        return base, is_bias
+    return f"lora_unet_{base.replace('.', '_')}", is_bias
 
 
-def _compute_gavish_donoho_svht(singular_values, m, n):
+def _compute_gavish_donoho_svht(singular_values: torch.Tensor, m: int, n: int) -> torch.Tensor:
     beta = min(m, n) / max(m, n)
-    omega = 0.56 * (beta ** 3) - 0.95 * (beta ** 2) + 1.82 * beta + 1.43
+    omega = 0.56 * (beta**3) - 0.95 * (beta**2) + 1.82 * beta + 1.43
     median_sv = torch.median(singular_values)
     tau = 0.25 * omega * median_sv
     return torch.clamp(singular_values - tau, min=1e-12)
 
 
-def _decompose_loha(delta_f, rank, iterations=3):
+def _decompose_loha(
+    delta_f: torch.Tensor,
+    rank: int,
+    iterations: int = 3,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
     m, n = delta_f.shape
     eff_rank = min(rank, m, n)
 
@@ -70,16 +84,22 @@ def _decompose_loha(delta_f, rank, iterations=3):
 
     for _ in range(iterations):
         m2 = w2_a @ w2_b
-        denom2 = (m2 * m2) + 1e-4
-        target_m1 = (delta_f * m2) / denom2
+        m2_sq = m2 * m2
+        eps2 = m2_sq.mean().clamp(min=1e-12) * 1e-2
+        target_m1 = (delta_f * m2) / (m2_sq + eps2)
+        if not bool(torch.isfinite(target_m1).all().item()):
+            target_m1 = torch.nan_to_num(target_m1, nan=0.0, posinf=0.0, neginf=0.0)
         u1, s1, vh1 = torch.linalg.svd(target_m1, full_matrices=False)
         s1_sqrt = torch.sqrt(torch.clamp(s1[:eff_rank], min=1e-12))
         w1_a = u1[:, :eff_rank] * s1_sqrt.unsqueeze(0)
         w1_b = s1_sqrt.unsqueeze(1) * vh1[:eff_rank, :]
 
         m1 = w1_a @ w1_b
-        denom1 = (m1 * m1) + 1e-4
-        target_m2 = (delta_f * m1) / denom1
+        m1_sq = m1 * m1
+        eps1 = m1_sq.mean().clamp(min=1e-12) * 1e-2
+        target_m2 = (delta_f * m1) / (m1_sq + eps1)
+        if not bool(torch.isfinite(target_m2).all().item()):
+            target_m2 = torch.nan_to_num(target_m2, nan=0.0, posinf=0.0, neginf=0.0)
         u2, s2, vh2 = torch.linalg.svd(target_m2, full_matrices=False)
         s2_sqrt = torch.sqrt(torch.clamp(s2[:eff_rank], min=1e-12))
         w2_a = u2[:, :eff_rank] * s2_sqrt.unsqueeze(0)
@@ -89,24 +109,26 @@ def _decompose_loha(delta_f, rank, iterations=3):
 
 
 def _decompose_delta_matrix(
-    delta_tensor,
-    lora_format,
-    rank,
-    lokr_factor,
-    out_dtype,
-    device,
-    clamp_lora=False,
-):
-    if delta_tensor is None or not delta_tensor.is_floating_point():
+    delta_tensor: torch.Tensor | None,
+    lora_format: str,
+    rank: int,
+    lokr_factor: int,
+    out_dtype: torch.dtype,
+    device: torch.device | str,
+    clamp_lora: bool = False,
+    is_bias: bool = False,
+) -> dict[str, torch.Tensor]:
+    if delta_tensor is None or not delta_tensor.is_floating_point() or delta_tensor.numel() == 0:
         return {}
-
-    if lora_format == "full_diff (lossless step)" or delta_tensor.ndim != 2:
-        return {"diff": delta_tensor.detach().to(device="cpu", dtype=out_dtype).contiguous()}
 
     delta_f = delta_tensor.detach().to(device=device, dtype=torch.float32)
     delta_norm = torch.linalg.norm(delta_f).item()
     if not math.isfinite(delta_norm) or delta_norm < 1e-7:
         return {}
+
+    if lora_format == "full_diff (lossless step)" or delta_tensor.ndim != 2 or is_bias:
+        diff_sfx = "diff_b" if is_bias else "diff"
+        return {diff_sfx: delta_tensor.detach().to(device="cpu", dtype=out_dtype).contiguous()}
 
     m, n = delta_f.shape
 
@@ -183,7 +205,13 @@ class KittenConvertedComponent:
     Lightweight wrapper around non-ModelPatcher objects (e.g. CLIP, VAE, raw dicts)
     carrying a target dtype override for AnimaModelSaver without mutating the original object in RAM.
     """
-    def __init__(self, inner, target_dtype, display_name=None):
+
+    def __init__(
+        self,
+        inner: Any,
+        target_dtype: torch.dtype,
+        display_name: str | None = None,
+    ) -> None:
         self.inner = inner
         self._kitten_forced_dtype = target_dtype
         self._kitten_display_name = display_name or getattr(inner, "_kitten_display_name", None)
@@ -196,7 +224,7 @@ class AnimaDtypeConverter:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
+    def INPUT_TYPES(cls) -> dict[str, Any]:
         dtype_choices = ["bf16", "fp16", "fp32", "fp64"]
         if "fp8_e4m3fn" in DTYPE_MAP:
             dtype_choices.append("fp8_e4m3fn")
@@ -213,9 +241,7 @@ class AnimaDtypeConverter:
                     },
                 ),
             },
-            "optional": DynamicUniversalInputs({
-                "input_1": (ANY_TYPE,),
-            }),
+            "optional": DynamicUniversalInputs({"input_1": (ANY_TYPE,)}),
         }
 
     RETURN_TYPES = (ANY_TYPE,) * MAX_DYNAMIC_MODELS
@@ -223,7 +249,7 @@ class AnimaDtypeConverter:
     FUNCTION = "convert_dtypes"
     CATEGORY = "kitten_merger/savers"
 
-    def _wrap_with_dtype(self, obj, target_dtype):
+    def _wrap_with_dtype(self, obj: Any, target_dtype: torch.dtype) -> Any:
         if obj is None:
             return None
 
@@ -242,22 +268,32 @@ class AnimaDtypeConverter:
         if hasattr(obj, "clone") and hasattr(obj, "model") and hasattr(obj, "patches"):
             cloned = obj.clone()
             cloned._kitten_forced_dtype = target_dtype
+            for attr in (
+                "_kitten_display_name",
+                "_kitten_merged",
+                "_kitten_stage_id",
+                "_kitten_source_id",
+            ):
+                val = getattr(obj, attr, None)
+                if val is not None:
+                    setattr(cloned, attr, val)
             return cloned
 
         return KittenConvertedComponent(obj, target_dtype)
 
-    def convert_dtypes(self, dtype="fp32", **kwargs):
+    def convert_dtypes(self, dtype: str = "fp32", **kwargs: Any) -> tuple[Any, ...]:
         target_dtype = DTYPE_MAP.get(dtype, torch.float32)
-        outputs = []
-        for i in range(1, MAX_DYNAMIC_MODELS + 1):
-            inp = kwargs.get(f"input_{i}")
-            outputs.append(self._wrap_with_dtype(inp, target_dtype))
-        return tuple(outputs)
+        return tuple(
+            self._wrap_with_dtype(kwargs.get(f"input_{i}"), target_dtype)
+            for i in range(1, MAX_DYNAMIC_MODELS + 1)
+        )
 
 
-def _classify_component(obj):
+def _classify_component(obj: Any) -> tuple[str, Any, torch.dtype | None]:
     raw = obj.inner if isinstance(obj, KittenConvertedComponent) else obj
-    forced_dtype = getattr(obj, "_kitten_forced_dtype", None) or getattr(raw, "_kitten_forced_dtype", None)
+    forced_dtype = getattr(obj, "_kitten_forced_dtype", None) or getattr(
+        raw, "_kitten_forced_dtype", None
+    )
 
     if raw is None:
         return "none", None, None
@@ -289,8 +325,10 @@ def _classify_component(obj):
     return "unknown", raw, forced_dtype
 
 
-def _cast_state_dict(sd, forced_dtype):
-    out = {}
+def _cast_state_dict(
+    sd: dict[str, Any], forced_dtype: torch.dtype | None
+) -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {}
     for k, v in sd.items():
         if not isinstance(v, torch.Tensor):
             continue
@@ -303,6 +341,25 @@ def _cast_state_dict(sd, forced_dtype):
     return out
 
 
+def _infer_lora_out_dtype(raw_obj: Any, forced_dtype: torch.dtype | None) -> torch.dtype:
+    if forced_dtype is not None:
+        return forced_dtype
+
+    if getattr(raw_obj, "lora_entries", None):
+        for entry in raw_obj.lora_entries.values():
+            if isinstance(entry, dict):
+                for val in entry.values():
+                    if isinstance(val, torch.Tensor) and val.is_floating_point():
+                        return val.dtype
+
+    if getattr(raw_obj, "_precomputed_sd", None):
+        for val in raw_obj._precomputed_sd.values():
+            if isinstance(val, torch.Tensor) and val.is_floating_point():
+                return val.dtype
+
+    return torch.bfloat16
+
+
 class AnimaModelSaver:
     """
     Universal Model / Checkpoint / LoRA Saver & Muxer.
@@ -311,28 +368,40 @@ class AnimaModelSaver:
     """
 
     @classmethod
-    def INPUT_TYPES(cls):
+    def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
                 "filename_prefix": (
                     "STRING",
                     {
                         "default": "diffusion_models/ComfyUI",
-                        "tooltip": "Subfolder and filename prefix inside ComfyUI's output directory (e.g. 'diffusion_models/ComfyUI' -> output/diffusion_models/ComfyUI_00001_.safetensors).",
+                        "tooltip": (
+                            "Subfolder and filename prefix inside ComfyUI's output directory "
+                            "(e.g. 'diffusion_models/ComfyUI' -> "
+                            "output/diffusion_models/ComfyUI_00001_.safetensors)."
+                        ),
                     },
                 ),
                 "save_mode": (
                     ["separate_files", "single_container"],
                     {
                         "default": "separate_files",
-                        "tooltip": "separate_files: saves each connected input to its own .safetensors file. single_container: muxes connected Model/CLIP/VAE inputs into one file (LoRAs are always saved separately).",
+                        "tooltip": (
+                            "separate_files: saves each connected input to its own .safetensors file. "
+                            "single_container: muxes connected Model/CLIP/VAE inputs into one file "
+                            "(LoRAs are always saved separately)."
+                        ),
                     },
                 ),
                 "lora_format": (
                     ["lora (SVD)", "lokr", "loha", "full_diff (lossless step)"],
                     {
                         "default": "lora (SVD)",
-                        "tooltip": "Format used when saving a LoRA input. Use 'lora (SVD)', 'lokr', or 'loha' for compact Kohya adapters, or 'full_diff (lossless step)' for zero-loss intermediate step saving.",
+                        "tooltip": (
+                            "Format used when saving a LoRA input. Use 'lora (SVD)', 'lokr', or "
+                            "'loha' for compact Kohya adapters, or 'full_diff (lossless step)' for "
+                            "zero-loss intermediate step saving."
+                        ),
                     },
                 ),
                 "lora_rank": (
@@ -352,34 +421,45 @@ class AnimaModelSaver:
                         "min": 1,
                         "max": 16,
                         "step": 1,
-                        "tooltip": "Kronecker factor when lora_format is 'lokr'.",
+                        "tooltip": "Kronecker factor when lora_format is 'lokr' (or clamp_lora is enabled).",
                     },
                 ),
                 "clamp_lora": (
                     "BOOLEAN",
                     {
                         "default": False,
-                        "tooltip": "When enabled on lora (SVD), runs an extra Kronecker SVD pass per layer to clamp singular value energy. Default off for 2x faster SVD saving.",
+                        "tooltip": (
+                            "When enabled on lora (SVD), runs an extra Kronecker SVD pass per layer "
+                            "to clamp singular value energy. Default off for 2x faster SVD saving."
+                        ),
                     },
                 ),
                 "dora_scale": (
                     ["passthrough", "merge", "drop"],
                     {
                         "default": "passthrough",
-                        "tooltip": "passthrough: keeps the primary LoRA's original dora_scale untouched. merge: blends dora_scale across stages. drop: omits dora_scale when saving.",
+                        "tooltip": (
+                            "passthrough: keeps the primary LoRA's original dora_scale untouched. "
+                            "merge: blends dora_scale across stages. drop: omits dora_scale when saving."
+                        ),
                     },
                 ),
             },
-            "optional": DynamicUniversalInputs({
-                "merge_schema": (
-                    "STRING",
-                    {
-                        "forceInput": True,
-                        "tooltip": "Optional: Connect merge_schema from Anima Model Merger to embed the merge recipe into the .safetensors metadata header.",
-                    },
-                ),
-                "input_1": (ANY_TYPE,),
-            }),
+            "optional": DynamicUniversalInputs(
+                {
+                    "merge_schema": (
+                        "STRING",
+                        {
+                            "forceInput": True,
+                            "tooltip": (
+                                "Optional: Connect merge_schema from Anima Model Merger to embed "
+                                "the merge recipe into the .safetensors metadata header."
+                            ),
+                        },
+                    ),
+                    "input_1": (ANY_TYPE,),
+                }
+            ),
             "hidden": {
                 "prompt": "PROMPT",
                 "extra_pnginfo": "EXTRA_PNGINFO",
@@ -395,63 +475,59 @@ class AnimaModelSaver:
 
     def _extract_lora_sd(
         self,
-        raw_obj,
-        forced_dtype,
-        lora_format,
-        lora_rank,
-        lokr_factor,
-        clamp_lora,
-        dora_scale_mode,
-        device,
-        unique_id=None,
-        pbar=None,
-    ):
-        out_dtype = forced_dtype
-        if out_dtype is None:
-            if raw_obj.lora_entries:
-                first_entry = next(iter(raw_obj.lora_entries.values()), None)
-                sample_t = (
-                    (first_entry.get("up") if first_entry.get("up") is not None else first_entry.get("diff"))
-                    if isinstance(first_entry, dict)
-                    else None
-                )
-                out_dtype = sample_t.dtype if isinstance(sample_t, torch.Tensor) else torch.bfloat16
-            elif raw_obj._precomputed_sd:
-                first_t = next(iter(raw_obj._precomputed_sd.values()), None)
-                out_dtype = first_t.dtype if isinstance(first_t, torch.Tensor) else torch.bfloat16
-            else:
-                out_dtype = torch.bfloat16
-
+        raw_obj: Any,
+        forced_dtype: torch.dtype | None,
+        lora_format: str,
+        lora_rank: int,
+        lokr_factor: int,
+        clamp_lora: bool,
+        dora_scale_mode: str,
+        device: torch.device | str,
+        unique_id: Any = None,
+        pbar: Any = None,
+    ) -> dict[str, torch.Tensor]:
+        out_dtype = _infer_lora_out_dtype(raw_obj, forced_dtype)
         precomputed_map = raw_obj._precomputed_sd or {}
         lowrank_map = raw_obj.lora_entries or {}
         base_strength = float(getattr(raw_obj, "strength", 1.0))
 
         keys = sorted(raw_obj.get_key_set(), key=str)
         total_k = max(1, len(keys))
-        out_sd = {}
+        out_sd: dict[str, torch.Tensor] = {}
         lossless_count = 0
         svd_count = 0
 
+        materialize_dtype = (
+            torch.float64
+            if (lora_format == "full_diff (lossless step)" and out_dtype == torch.float64)
+            else torch.float32
+        )
+
         for idx, k in enumerate(keys, start=1):
-            if (
-                lora_format == "lora (SVD)"
-                and k not in precomputed_map
-                and k in lowrank_map
-            ):
+            prefix, is_bias = _normalize_kohya_lora_prefix(k)
+
+            if lora_format == "lora (SVD)" and k not in precomputed_map and k in lowrank_map:
                 entry = lowrank_map[k]
                 if isinstance(entry, dict):
                     entry_scale = float(entry.get("scale", 1.0))
                     eff_strength = base_strength * entry_scale
                     if abs(eff_strength) <= 1e-7:
                         continue
-                    prefix = _normalize_kohya_lora_prefix(k)
-                    if "up" in entry and "down" in entry and entry["up"] is not None and entry["down"] is not None:
+                    if (
+                        not is_bias
+                        and entry.get("up") is not None
+                        and entry.get("down") is not None
+                        and entry.get("mid") is None
+                    ):
                         up_t = entry["up"].detach()
                         down_t = entry["down"].detach().to(device="cpu", dtype=out_dtype)
-                        rank = down_t.shape[0]
-                        raw_alpha = float(entry.get("alpha") if entry.get("alpha") is not None else rank)
+                        rank = int(down_t.shape[0])
+                        raw_alpha = float(
+                            entry["alpha"] if entry.get("alpha") is not None else rank
+                        )
                         if eff_strength < 0.0:
-                            up_t = (-up_t.float()).to(device="cpu", dtype=out_dtype)
+                            calc_fn = up_t.double if out_dtype == torch.float64 else up_t.float
+                            up_t = (-calc_fn()).to(device="cpu", dtype=out_dtype)
                             alpha = raw_alpha * abs(eff_strength)
                         else:
                             up_t = up_t.to(device="cpu", dtype=out_dtype)
@@ -459,19 +535,31 @@ class AnimaModelSaver:
                         out_sd[f"{prefix}.lora_up.weight"] = up_t.contiguous()
                         out_sd[f"{prefix}.lora_down.weight"] = down_t.contiguous()
                         out_sd[f"{prefix}.alpha"] = torch.tensor(float(alpha), dtype=torch.float32)
-                        if dora_scale_mode != "drop" and hasattr(raw_obj, "get_dora_scale"):
-                            if not bool(entry.get("interpolated", False)):
-                                ds = raw_obj.get_dora_scale(k, mode=dora_scale_mode)
-                                if ds is not None:
-                                    out_sd[f"{prefix}.dora_scale"] = (
-                                        ds.detach().to(device="cpu", dtype=out_dtype).contiguous()
-                                    )
+                        if (
+                            dora_scale_mode != "drop"
+                            and hasattr(raw_obj, "get_dora_scale")
+                            and not bool(entry.get("interpolated", False))
+                        ):
+                            ds = raw_obj.get_dora_scale(k, mode=dora_scale_mode)
+                            if ds is not None:
+                                out_sd[f"{prefix}.dora_scale"] = (
+                                    ds.detach().to(device="cpu", dtype=out_dtype).contiguous()
+                                )
                         lossless_count += 1
                         continue
-                    elif "diff" in entry and entry["diff"] is not None:
-                        diff_t = (entry["diff"].detach().float() * eff_strength).to(dtype=out_dtype).contiguous().cpu()
-                        out_sd[f"{prefix}.diff"] = diff_t
-                        lossless_count += 1
+
+                    if entry.get("diff") is not None:
+                        raw_diff = entry["diff"].detach()
+                        calc_diff = (
+                            raw_diff.double() if out_dtype == torch.float64 else raw_diff.float()
+                        ) * eff_strength
+                        d_norm = torch.linalg.norm(calc_diff.float()).item()
+                        if math.isfinite(d_norm) and d_norm >= 1e-7:
+                            diff_sfx = "diff_b" if is_bias else "diff"
+                            out_sd[f"{prefix}.{diff_sfx}"] = (
+                                calc_diff.to(dtype=out_dtype).contiguous().cpu()
+                            )
+                            lossless_count += 1
                         continue
 
             if svd_count % 8 == 0 or idx == total_k:
@@ -485,10 +573,10 @@ class AnimaModelSaver:
                 if pbar is not None:
                     pbar.update_absolute(int((idx / total_k) * 75), 100)
 
-            delta_t = raw_obj.materialize_key(k, dtype=torch.float32, device=device)
+            delta_t = raw_obj.materialize_key(k, dtype=materialize_dtype, device=device)
             if delta_t is None:
                 continue
-            prefix = _normalize_kohya_lora_prefix(k)
+
             layer_dict = _decompose_delta_matrix(
                 delta_t,
                 lora_format=lora_format,
@@ -497,13 +585,16 @@ class AnimaModelSaver:
                 out_dtype=out_dtype,
                 device=device,
                 clamp_lora=bool(clamp_lora),
+                is_bias=is_bias,
             )
             if layer_dict:
                 for sfx, tensor in layer_dict.items():
                     out_sd[f"{prefix}.{sfx}"] = tensor
-                if dora_scale_mode != "drop" and hasattr(raw_obj, "get_dora_scale"):
+                if not is_bias and dora_scale_mode != "drop" and hasattr(raw_obj, "get_dora_scale"):
                     entry_orig = lowrank_map.get(k)
-                    is_interp = isinstance(entry_orig, dict) and bool(entry_orig.get("interpolated", False))
+                    is_interp = isinstance(entry_orig, dict) and bool(
+                        entry_orig.get("interpolated", False)
+                    )
                     if not is_interp:
                         ds = raw_obj.get_dora_scale(k, mode=dora_scale_mode)
                         if ds is not None:
@@ -513,29 +604,29 @@ class AnimaModelSaver:
                 svd_count += 1
             del delta_t
 
-        print(  # noqa: T201
+        print(
             f"[KittenMerger] LoRA extraction: {lossless_count} lossless low-rank keys, "
-            f"{svd_count} SVD-decomposed keys (clamp_lora={clamp_lora})"
+            f"{svd_count} decomposed keys (format={lora_format}, clamp_lora={clamp_lora})"
         )
         return out_sd
 
     def _extract_component_sd(
         self,
-        kind,
-        raw_obj,
-        forced_dtype,
-        idx_in_kind,
-        total_in_kind,
-        is_multi_component_mux,
-        lora_format,
-        lora_rank,
-        lokr_factor,
-        clamp_lora,
-        dora_scale_mode,
-        device,
-        unique_id=None,
-        pbar=None,
-    ):
+        kind: str,
+        raw_obj: Any,
+        forced_dtype: torch.dtype | None,
+        idx_in_kind: int,
+        total_in_kind: int,
+        is_multi_component_mux: bool,
+        lora_format: str,
+        lora_rank: int,
+        lokr_factor: int,
+        clamp_lora: bool,
+        dora_scale_mode: str,
+        device: torch.device | str,
+        unique_id: Any = None,
+        pbar: Any = None,
+    ) -> dict[str, torch.Tensor]:
         if kind == "lora":
             return self._extract_lora_sd(
                 raw_obj,
@@ -553,23 +644,20 @@ class AnimaModelSaver:
         if kind == "model":
             sd = materialize_patched_state_dict(raw_obj, device=device)
             casted = _cast_state_dict(sd, forced_dtype)
-            aligned = {}
+            aligned: dict[str, torch.Tensor] = {}
             for k, v in casted.items():
                 clean_k = strip_diffusion_prefix(k)
                 if clean_k.startswith("model_sampling."):
                     continue
                 if is_multi_component_mux:
-                    if total_in_kind > 1:
-                        pfx = f"model.diffusion_model_{idx_in_kind}."
-                    else:
-                        pfx = "model.diffusion_model."
-                    aligned[f"{pfx}{clean_k}"] = v
+                    pfx = (
+                        f"model.diffusion_model_{idx_in_kind}."
+                        if total_in_kind > 1
+                        else "model.diffusion_model."
+                    )
                 else:
-                    if total_in_kind > 1:
-                        pfx = f"net_{idx_in_kind}."
-                        aligned[f"{pfx}{clean_k}"] = v
-                    else:
-                        aligned[f"net.{clean_k}"] = v
+                    pfx = f"net_{idx_in_kind}." if total_in_kind > 1 else "net."
+                aligned[f"{pfx}{clean_k}"] = v
             return aligned
 
         if kind == "clip":
@@ -582,17 +670,32 @@ class AnimaModelSaver:
             casted = _cast_state_dict(sd, forced_dtype)
             aligned = {}
             has_known_te_prefix = any(
-                k.startswith(("cond_stage_model.", "text_encoders.", "clip.", "t5xxl.", "qwen.", "conditioner."))
-                for k in casted.keys()
+                k.startswith(
+                    (
+                        "cond_stage_model.",
+                        "text_encoders.",
+                        "clip.",
+                        "t5xxl.",
+                        "qwen.",
+                        "conditioner.",
+                    )
+                )
+                for k in casted
             )
             for k, v in casted.items():
                 if has_known_te_prefix or not is_multi_component_mux:
-                    if total_in_kind > 1 and not k.startswith(("text_encoders.", "cond_stage_model.")):
+                    if total_in_kind > 1 and not k.startswith(
+                        ("text_encoders.", "cond_stage_model.")
+                    ):
                         aligned[f"text_encoders.te_{idx_in_kind}.{k}"] = v
                     else:
                         aligned[k] = v
                 else:
-                    pfx = f"text_encoders.te_{idx_in_kind}." if total_in_kind > 1 else "cond_stage_model."
+                    pfx = (
+                        f"text_encoders.te_{idx_in_kind}."
+                        if total_in_kind > 1
+                        else "cond_stage_model."
+                    )
                     aligned[f"{pfx}{k}"] = v
             return aligned
 
@@ -606,15 +709,22 @@ class AnimaModelSaver:
             casted = _cast_state_dict(sd, forced_dtype)
             aligned = {}
             for k, v in casted.items():
-                clean_v_k = k[len("first_stage_model."):] if k.startswith("first_stage_model.") else (
-                    k[len("vae."):] if k.startswith("vae.") else k
-                )
+                if k.startswith("first_stage_model."):
+                    clean_v_k = k[len("first_stage_model.") :]
+                elif k.startswith("vae."):
+                    clean_v_k = k[len("vae.") :]
+                else:
+                    clean_v_k = k
+
                 if is_multi_component_mux:
-                    pfx = f"first_stage_model_{idx_in_kind}." if total_in_kind > 1 else "first_stage_model."
-                    aligned[f"{pfx}{clean_v_k}"] = v
+                    pfx = (
+                        f"first_stage_model_{idx_in_kind}."
+                        if total_in_kind > 1
+                        else "first_stage_model."
+                    )
                 else:
                     pfx = f"vae_{idx_in_kind}." if total_in_kind > 1 else ""
-                    aligned[f"{pfx}{clean_v_k}"] = v
+                aligned[f"{pfx}{clean_v_k}"] = v
             return aligned
 
         if kind == "dict":
@@ -625,7 +735,16 @@ class AnimaModelSaver:
 
         return {}
 
-    def _write_single_safetensors(self, sd, filename_prefix, is_lora, component_summaries, schema_str, prompt, extra_pnginfo):
+    def _write_single_safetensors(
+        self,
+        sd: dict[str, torch.Tensor],
+        filename_prefix: str,
+        is_lora: bool,
+        component_summaries: list[str],
+        schema_str: str,
+        prompt: Any,
+        extra_pnginfo: Any,
+    ) -> tuple[str, str]:
         out_dir = folder_paths.get_output_directory()
         full_output_folder, filename, counter, _, _ = folder_paths.get_save_image_path(
             filename_prefix, out_dir
@@ -639,8 +758,8 @@ class AnimaModelSaver:
                 break
             counter += 1
 
-        out_stem = out_filename[:-len(".safetensors")] if out_filename.endswith(".safetensors") else out_filename
-        metadata = {
+        out_stem = out_filename.removesuffix(".safetensors")
+        metadata: dict[str, str] = {
             "modelspec.architecture": "anima/lora" if is_lora else "anima",
             "modelspec.prediction_type": "sd3",
             "modelspec.resolution": "2048x2048",
@@ -648,16 +767,12 @@ class AnimaModelSaver:
             "modelspec.date": datetime.now(UTC).astimezone().strftime("%Y-%m-%dT%H:%M:%S"),
         }
         if prompt is not None:
-            try:
+            with contextlib.suppress(Exception):
                 metadata["prompt"] = json.dumps(prompt)
-            except Exception:
-                pass
-        if extra_pnginfo is not None and isinstance(extra_pnginfo, dict):
+        if isinstance(extra_pnginfo, dict):
             for k, v in extra_pnginfo.items():
-                try:
-                    metadata[k] = json.dumps(v)
-                except Exception:
-                    pass
+                with contextlib.suppress(Exception):
+                    metadata[str(k)] = json.dumps(v)
         if schema_str:
             metadata["kitten_merge_schema"] = schema_str
         metadata["kitten_mux_components"] = " | ".join(component_summaries)
@@ -667,24 +782,24 @@ class AnimaModelSaver:
 
     def save_muxed_model(
         self,
-        filename_prefix="diffusion_models/ComfyUI",
-        save_mode="separate_files",
-        lora_format="lora (SVD)",
-        lora_rank=32,
-        lokr_factor=8,
-        clamp_lora=False,
-        dora_scale="passthrough",
-        merge_schema=None,
-        prompt=None,
-        extra_pnginfo=None,
-        unique_id=None,
-        **kwargs,
-    ):
+        filename_prefix: str = "diffusion_models/ComfyUI",
+        save_mode: str = "separate_files",
+        lora_format: str = "lora (SVD)",
+        lora_rank: int = 32,
+        lokr_factor: int = 8,
+        clamp_lora: bool = False,
+        dora_scale: str = "passthrough",
+        merge_schema: Any = None,
+        prompt: Any = None,
+        extra_pnginfo: Any = None,
+        unique_id: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         t_start = time.perf_counter()
         device = comfy.model_management.get_torch_device()
 
-        classified_inputs = []
-        counts_by_kind = {}
+        classified_inputs: list[tuple[int, str, Any, torch.dtype | None, int]] = []
+        counts_by_kind: dict[str, int] = {}
         schema_str = str(merge_schema).strip() if merge_schema else ""
 
         for i in range(1, MAX_DYNAMIC_MODELS + 1):
@@ -700,8 +815,9 @@ class AnimaModelSaver:
                 continue
             if kind == "virtual_stage":
                 raise ValueError(
-                    f"AnimaModelSaver: input_{i} is an unwired VirtualStageModel ({getattr(raw_obj, '_kitten_stage_id', 'stage')}). "
-                    f"Wire the stage's MODEL output slot directly from Anima Model Merger so it materializes in RAM."
+                    f"AnimaModelSaver: input_{i} is an unwired VirtualStageModel "
+                    f"({getattr(raw_obj, '_kitten_stage_id', 'stage')}). Wire the stage's MODEL "
+                    "output slot directly from Anima Model Merger so it materializes in RAM."
                 )
             if kind == "unknown":
                 continue
@@ -710,16 +826,18 @@ class AnimaModelSaver:
 
         if not classified_inputs:
             msg = "AnimaModelSaver: No valid model/LoRA/CLIP/VAE inputs connected. Nothing saved."
-            print(f"[KittenMerger] {msg}")  # noqa: T201
+            print(f"[KittenMerger] {msg}")
             return {"ui": {"saved_path": [msg]}, "result": (msg,)}
 
         pbar = comfy.utils.ProgressBar(100)
-        saved_paths = []
-        all_summaries = []
+        saved_paths: list[str] = []
+        all_summaries: list[str] = []
 
         if save_mode == "separate_files":
             total_items = len(classified_inputs)
-            for step_idx, (slot_num, kind, raw_obj, forced_dtype, _) in enumerate(classified_inputs, start=1):
+            for step_idx, (slot_num, kind, raw_obj, forced_dtype, _) in enumerate(
+                classified_inputs, start=1
+            ):
                 send_kitten_progress(
                     unique_id,
                     f"Saving Input {step_idx}/{total_items} ({kind.upper()}: input_{slot_num})",
@@ -746,8 +864,19 @@ class AnimaModelSaver:
                 if not comp_sd:
                     continue
                 sample_dt = next(
-                    (str(t.dtype).replace("torch.", "") for t in comp_sd.values() if isinstance(t, torch.Tensor) and t.ndim >= 2),
-                    "empty",
+                    (
+                        str(t.dtype).replace("torch.", "")
+                        for t in comp_sd.values()
+                        if isinstance(t, torch.Tensor) and t.ndim >= 2
+                    ),
+                    next(
+                        (
+                            str(t.dtype).replace("torch.", "")
+                            for t in comp_sd.values()
+                            if isinstance(t, torch.Tensor)
+                        ),
+                        "empty",
+                    ),
                 )
                 disp = getattr(raw_obj, "_kitten_display_name", None) or f"input_{slot_num}"
                 summary = f"{kind}:{disp}[{sample_dt}, {len(comp_sd)} keys]"
@@ -769,14 +898,16 @@ class AnimaModelSaver:
             mux_inputs = [x for x in classified_inputs if x[1] != "lora"]
             mux_kinds = {x[1] for x in mux_inputs}
             is_multi_component_mux = len(mux_kinds) > 1
-            mux_counts = {}
+            mux_counts: dict[str, int] = {}
             for _, k_type, _, _, _ in mux_inputs:
                 mux_counts[k_type] = mux_counts.get(k_type, 0) + 1
 
             if mux_inputs:
-                combined_sd = {}
-                mux_summaries = []
-                for step_idx, (slot_num, kind, raw_obj, forced_dtype, idx_in_kind) in enumerate(mux_inputs, start=1):
+                combined_sd: dict[str, torch.Tensor] = {}
+                mux_summaries: list[str] = []
+                for step_idx, (slot_num, kind, raw_obj, forced_dtype, idx_in_kind) in enumerate(
+                    mux_inputs, start=1
+                ):
                     send_kitten_progress(
                         unique_id,
                         f"Step 1/2: Materializing {kind.upper()} (input_{slot_num})",
@@ -800,8 +931,14 @@ class AnimaModelSaver:
                         unique_id=unique_id,
                         pbar=pbar,
                     )
+                    if not comp_sd:
+                        continue
                     sample_dt = next(
-                        (str(t.dtype).replace("torch.", "") for t in comp_sd.values() if isinstance(t, torch.Tensor)),
+                        (
+                            str(t.dtype).replace("torch.", "")
+                            for t in comp_sd.values()
+                            if isinstance(t, torch.Tensor)
+                        ),
                         "empty",
                     )
                     disp = getattr(raw_obj, "_kitten_display_name", None) or f"input_{slot_num}"
@@ -809,7 +946,9 @@ class AnimaModelSaver:
                     combined_sd.update(comp_sd)
 
                 if combined_sd:
-                    send_kitten_progress(unique_id, "Step 2/2: Writing Container", filename_prefix, 85, 100)
+                    send_kitten_progress(
+                        unique_id, "Step 2/2: Writing Container", filename_prefix, 85, 100
+                    )
                     out_path, _ = self._write_single_safetensors(
                         combined_sd,
                         filename_prefix=filename_prefix,
@@ -823,7 +962,7 @@ class AnimaModelSaver:
                     saved_paths.append(out_path)
                     all_summaries.extend(mux_summaries)
 
-            for slot_num, kind, raw_obj, forced_dtype, _ in lora_inputs:
+            for slot_num, _, raw_obj, forced_dtype, _ in lora_inputs:
                 comp_sd = self._extract_component_sd(
                     kind="lora",
                     raw_obj=raw_obj,
@@ -859,10 +998,12 @@ class AnimaModelSaver:
         elapsed = time.perf_counter() - t_start
         pbar.update_absolute(100, 100)
         result_str = "\n".join(saved_paths) if saved_paths else "Nothing saved."
-        send_kitten_progress(unique_id, "done", f"Saved {len(saved_paths)} file(s) ({elapsed:.2f}s)", 100, 100)
-        print(  # noqa: T201
-             f"[KittenMerger] AnimaModelSaver saved {len(saved_paths)} file(s) in {elapsed:.2f}s: "
-             f"{', '.join(saved_paths)} ({' | '.join(all_summaries)})"
-         )
+        send_kitten_progress(
+            unique_id, "done", f"Saved {len(saved_paths)} file(s) ({elapsed:.2f}s)", 100, 100
+        )
+        print(
+            f"[KittenMerger] AnimaModelSaver saved {len(saved_paths)} file(s) in {elapsed:.2f}s: "
+            f"{', '.join(saved_paths)} ({' | '.join(all_summaries)})"
+        )
 
         return {"ui": {"saved_path": [result_str]}, "result": (result_str,)}

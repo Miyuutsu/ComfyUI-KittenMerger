@@ -1,6 +1,9 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
+const MAX_DYNAMIC_INPUTS = 32;
+const MAX_MERGE_STAGES = 32;
+
 const SUB_LAYERS = [
     "adaln_modulation_self_attn",
     "adaln_modulation_cross_attn",
@@ -171,17 +174,25 @@ function resolveUpstreamModelName(node, inp, slotIndex, visited = new Set()) {
     const originNode = graph.getNodeById(linkObj.origin_id);
     if (!originNode) return null;
 
+    if (originNode.type === "AnimaDtypeConverter") {
+        const expectedName = `input_${linkObj.origin_slot + 1}`;
+        const namedIdx = (originNode.inputs || []).findIndex((x) => x?.name === expectedName);
+        const targetSlot = namedIdx !== -1 ? namedIdx : linkObj.origin_slot;
+        const targetInp = originNode.inputs?.[targetSlot] || originNode.inputs?.[0];
+        if (targetInp) {
+            return resolveUpstreamModelName(originNode, targetInp, targetSlot, visited);
+        }
+    }
+
     if (
         originNode.type === "Reroute" ||
-        originNode.type === "AnimaDtypeConverter" ||
         (originNode.inputs?.length === 1 &&
             originNode.outputs?.length === 1 &&
             (!originNode.widgets || originNode.widgets.length === 0))
     ) {
-        const targetSlot = originNode.type === "AnimaDtypeConverter" ? linkObj.origin_slot : 0;
-        const targetInp = originNode.inputs?.[targetSlot] || originNode.inputs?.[0];
+        const targetInp = originNode.inputs?.[0];
         if (targetInp) {
-            return resolveUpstreamModelName(originNode, targetInp, targetSlot, visited);
+            return resolveUpstreamModelName(originNode, targetInp, 0, visited);
         }
     }
 
@@ -361,7 +372,10 @@ function parseImportPayload(rawText) {
                         });
                     }
                 } else if (n.type === "ModelMergeAnima2_9B_Granular" && Array.isArray(n.widgets_values)) {
-                    const ov = mapWidgetArrayToOverrides(n.widgets_values, "ModelMergeAnima2_9B_Granular");
+                    const ov = mapWidgetArrayToOverrides(
+                        n.widgets_values,
+                        "ModelMergeAnima2_9B_Granular"
+                    );
                     if (ov) {
                         legacyGranularNodes.push({
                             label: `Node #${n.id} (${n.title || n.type}) [249 granular sub-layer weights]`,
@@ -412,7 +426,8 @@ function parseImportPayload(rawText) {
             }
             return {
                 kind: "error",
-                message: "Workflow JSON loaded, but no ModelMergeAnima2_9B, ModelMergeAnima2_9B_Granular, or AnimaModelMerger nodes were found.",
+                message:
+                    "Workflow JSON loaded, but no ModelMergeAnima2_9B, ModelMergeAnima2_9B_Granular, or AnimaModelMerger nodes were found.",
             };
         }
 
@@ -463,7 +478,10 @@ function parseImportPayload(rawText) {
             for (const [k, v] of Object.entries(data)) {
                 const num = parseFloat(v);
                 if (!Number.isNaN(num)) {
-                    const normKey = k.endsWith(".") || k.endsWith(".weight") || k.endsWith(".bias") ? k : `${k}.`;
+                    const normKey =
+                        k.endsWith(".") || k.endsWith(".weight") || k.endsWith(".bias")
+                            ? k
+                            : `${k}.`;
                     ov[normKey] = Number(num.toFixed(4));
                 }
             }
@@ -516,7 +534,8 @@ function parseImportPayload(rawText) {
 
     return {
         kind: "error",
-        message: "Could not parse input. Paste a workflow JSON, stage/recipe JSON, key:value pairs, or 45 / 249 float values.",
+        message:
+            "Could not parse input. Paste a workflow JSON, stage/recipe JSON, key:value pairs, or 45 / 249 float values.",
     };
 }
 
@@ -549,7 +568,8 @@ function normalizeStageObj(st, idx, fallbackViewMode = "sub_layers") {
         global_ratio,
         fix_zeros,
         overrides: st.overrides && typeof st.overrides === "object" ? { ...st.overrides } : {},
-        op_overrides: st.op_overrides && typeof st.op_overrides === "object" ? { ...st.op_overrides } : {},
+        op_overrides:
+            st.op_overrides && typeof st.op_overrides === "object" ? { ...st.op_overrides } : {},
         auto_zero_keys: Array.isArray(st.auto_zero_keys) ? [...st.auto_zero_keys] : [],
     };
 }
@@ -578,6 +598,16 @@ function formatStageTabLabel(st) {
 }
 
 function buildTreeStructure(blockCount = 40, customLeafKeys = null) {
+    let maxAdapterBlock = 5;
+    if (Array.isArray(customLeafKeys)) {
+        for (const k of customLeafKeys) {
+            const m = /^llm_adapter\.blocks\.(\d+)\./.exec(k);
+            if (m) {
+                maxAdapterBlock = Math.max(maxAdapterBlock, parseInt(m[1], 10));
+            }
+        }
+    }
+
     const groups = [
         {
             id: "embedders.",
@@ -591,12 +621,12 @@ function buildTreeStructure(blockCount = 40, customLeafKeys = null) {
         },
         {
             id: "llm_adapter.",
-            label: "LLM Adapter (embed / norm / 0..5)",
+            label: `LLM Adapter (embed / norm / 0..${maxAdapterBlock})`,
             children: [
                 { id: "llm_adapter.embed.", label: "llm_adapter.embed.", children: [] },
                 { id: "llm_adapter.norm.", label: "llm_adapter.norm.", children: [] },
                 { id: "llm_adapter.out_proj.", label: "llm_adapter.out_proj.", children: [] },
-                ...Array.from({ length: 6 }, (_, i) => ({
+                ...Array.from({ length: maxAdapterBlock + 1 }, (_, i) => ({
                     id: `llm_adapter.blocks.${i}.`,
                     label: `llm_adapter.blocks.${i}.`,
                     children: [],
@@ -716,14 +746,18 @@ function ensureConfiguredSlotsExist(node, info) {
 app.registerExtension({
     name: "KittenMerger.AnimaMergerUI",
     setup() {
-        api.addEventListener("kitten_merger_progress", (ev) => {
-            const d = ev.detail;
-            if (!d || !d.node_id) return;
-            const node = app.graph?.getNodeById(Number(d.node_id)) || app.graph?.getNodeById(d.node_id);
-            if (node && typeof node._updateProgressBanner === "function") {
-                node._updateProgressBanner(d.phase, d.detail, d.current, d.total);
-            }
-        });
+        if (!window.__kittenMergerProgressBound) {
+            window.__kittenMergerProgressBound = true;
+            api.addEventListener("kitten_merger_progress", (ev) => {
+                const d = ev.detail;
+                if (!d || !d.node_id) return;
+                const node =
+                    app.graph?.getNodeById(Number(d.node_id)) || app.graph?.getNodeById(d.node_id);
+                if (node && typeof node._updateProgressBanner === "function") {
+                    node._updateProgressBanner(d.phase, d.detail, d.current, d.total);
+                }
+            });
+        }
     },
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
         if (nodeData.name !== "AnimaModelMerger") {
@@ -831,7 +865,10 @@ app.registerExtension({
                     }
                 });
 
-                const targetInputCount = Math.min(32, Math.max(1, highestConnectedInput + 1));
+                const targetInputCount = Math.min(
+                    MAX_DYNAMIC_INPUTS,
+                    Math.max(1, highestConnectedInput + 1)
+                );
                 const desiredInputCount = canShrink
                     ? targetInputCount
                     : Math.max(targetInputCount, highestExistingInput);
@@ -975,7 +1012,10 @@ app.registerExtension({
             const mutated = syncDynamicModelSlots(node, options);
             const connSig = (node.inputs || [])
                 .filter((inp) => /^model_\d+$/.test(inp.name || ""))
-                .map((inp, idx) => `${inp.name}:${isInputSlotConnected(node, inp, idx) ? "1" : "0"}:${inp.label || ""}`)
+                .map(
+                    (inp, idx) =>
+                        `${inp.name}:${isInputSlotConnected(node, inp, idx) ? "1" : "0"}:${inp.label || ""}`
+                )
                 .join("|");
 
             if (mutated || node._lastConnSig !== connSig) {
@@ -1079,12 +1119,14 @@ app.registerExtension({
                 try {
                     const parsed = JSON.parse(recipeWidget.value);
                     if (!parsed || typeof parsed !== "object") return;
-                    const fallbackMode = parsed.viewMode ? normalizeViewMode(parsed.viewMode) : "sub_layers";
+                    const fallbackMode = parsed.viewMode
+                        ? normalizeViewMode(parsed.viewMode)
+                        : "sub_layers";
                     this._mergerState.viewMode = fallbackMode;
                     if (Array.isArray(parsed.stages) && parsed.stages.length > 0) {
-                        this._mergerState.stages = parsed.stages.map((s, i) =>
-                            normalizeStageObj(s, i, fallbackMode)
-                        );
+                        this._mergerState.stages = parsed.stages
+                            .slice(0, MAX_MERGE_STAGES)
+                            .map((s, i) => normalizeStageObj(s, i, fallbackMode));
                     }
                     if (typeof parsed.activeStageIdx === "number") {
                         this._mergerState.activeStageIdx = Math.max(
@@ -1208,7 +1250,8 @@ app.registerExtension({
                 flex-shrink: 0;
             `;
             const statusTextRow = document.createElement("div");
-            statusTextRow.style.cssText = "display: flex; justify-content: space-between; align-items: center;";
+            statusTextRow.style.cssText =
+                "display: flex; justify-content: space-between; align-items: center;";
             const statusPhaseSpan = document.createElement("span");
             statusPhaseSpan.style.fontWeight = "bold";
             const statusDetailSpan = document.createElement("span");
@@ -1217,27 +1260,38 @@ app.registerExtension({
             statusTextRow.appendChild(statusDetailSpan);
 
             const statusTrack = document.createElement("div");
-            statusTrack.style.cssText = "width: 100%; height: 4px; background: #0e1a24; border-radius: 2px; overflow: hidden;";
+            statusTrack.style.cssText =
+                "width: 100%; height: 4px; background: #0e1a24; border-radius: 2px; overflow: hidden;";
             const statusFill = document.createElement("div");
-            statusFill.style.cssText = "width: 0%; height: 100%; background: #3498db; transition: width 0.08s linear;";
+            statusFill.style.cssText =
+                "width: 0%; height: 100%; background: #3498db; transition: width 0.08s linear;";
             statusTrack.appendChild(statusFill);
             statusBanner.appendChild(statusTextRow);
             statusBanner.appendChild(statusTrack);
 
+            this._progressHideTimer = null;
             this._updateProgressBanner = (phase, detail, current, total) => {
+                if (this._progressHideTimer) {
+                    clearTimeout(this._progressHideTimer);
+                    this._progressHideTimer = null;
+                }
                 if (!phase || phase === "done") {
                     statusPhaseSpan.textContent = "Merge Complete";
                     statusDetailSpan.textContent = detail || "100%";
                     statusFill.style.width = "100%";
                     statusFill.style.background = "#2ecc71";
-                    setTimeout(() => {
+                    this._progressHideTimer = setTimeout(() => {
                         statusBanner.style.display = "none";
+                        this._progressHideTimer = null;
                     }, 1200);
                     return;
                 }
                 statusBanner.style.display = "flex";
                 statusFill.style.background = "#3498db";
-                const pct = Math.max(0, Math.min(100, Math.round((current / Math.max(1, total)) * 100)));
+                const pct = Math.max(
+                    0,
+                    Math.min(100, Math.round((current / Math.max(1, total)) * 100))
+                );
                 statusPhaseSpan.textContent = phase;
                 statusDetailSpan.textContent = `${detail ? detail + " — " : ""}${pct}%`;
                 statusFill.style.width = `${pct}%`;
@@ -1287,6 +1341,27 @@ app.registerExtension({
                 return stList[this._mergerState.activeStageIdx];
             };
 
+            const markKeyManual = (stage, key) => {
+                if (Array.isArray(stage.auto_zero_keys)) {
+                    const idx = stage.auto_zero_keys.indexOf(key);
+                    if (idx !== -1) {
+                        stage.auto_zero_keys.splice(idx, 1);
+                    }
+                }
+            };
+
+            const setStageOverride = (stage, key, val) => {
+                if (!stage.overrides) stage.overrides = {};
+                stage.overrides[key] = val;
+                markKeyManual(stage, key);
+            };
+
+            const clearStageOverride = (stage, key) => {
+                if (stage.overrides) delete stage.overrides[key];
+                if (stage.op_overrides) delete stage.op_overrides[key];
+                markKeyManual(stage, key);
+            };
+
             const resolveCustomNameForSource = (srcId) => {
                 if (!srcId || srcId === "none") return null;
                 const nameMap = this._mergerState.resolvedModelNames || {};
@@ -1321,6 +1396,9 @@ app.registerExtension({
 
                 let count = 0;
                 for (const [k, val] of Object.entries(fixes)) {
+                    const isExistingManual =
+                        stage.overrides[k] !== undefined && !stage.auto_zero_keys.includes(k);
+                    if (isExistingManual) continue;
                     stage.overrides[k] = val;
                     if (!stage.auto_zero_keys.includes(k)) {
                         stage.auto_zero_keys.push(k);
@@ -1334,14 +1412,6 @@ app.registerExtension({
                 if (Array.isArray(stage.auto_zero_keys) && stage.overrides) {
                     for (const k of stage.auto_zero_keys) {
                         delete stage.overrides[k];
-                    }
-                }
-                const fixes = this._mergerState.stageZeroFixes?.[stage.id];
-                if (fixes && stage.overrides) {
-                    for (const [k, val] of Object.entries(fixes)) {
-                        if (stage.overrides[k] === val) {
-                            delete stage.overrides[k];
-                        }
                     }
                 }
                 stage.auto_zero_keys = [];
@@ -1499,7 +1569,7 @@ app.registerExtension({
                 slider.min = "0";
                 slider.max = "1";
                 slider.step = "0.01";
-                slider.value = String(effectiveValue);
+                slider.value = String(Math.max(0, Math.min(1, effectiveValue)));
                 slider.style.cssText = "width: 88px; cursor: pointer; margin: 0; flex-shrink: 0;";
 
                 const numInput = document.createElement("input");
@@ -1547,7 +1617,7 @@ app.registerExtension({
                         }
                     }
                     dragSnapshot = {
-                        baseVal: effectiveValue,
+                        baseVal: Math.max(0, Math.min(1, effectiveValue)),
                         rows: snap,
                     };
                 };
@@ -1564,13 +1634,13 @@ app.registerExtension({
                         const st = getActiveStage();
                         for (const [selId, startVal] of dragSnapshot.rows.entries()) {
                             const nextVal = Math.max(
-                                0,
-                                Math.min(1, Number((startVal + delta).toFixed(4)))
+                                -2,
+                                Math.min(3, Number((startVal + delta).toFixed(4)))
                             );
-                            st.overrides[selId] = nextVal;
+                            setStageOverride(st, selId, nextVal);
                             const ctrl = activeRowControlsMap.get(selId);
                             if (ctrl && selId !== rowId) {
-                                ctrl.slider.value = String(nextVal);
+                                ctrl.slider.value = String(Math.max(0, Math.min(1, nextVal)));
                                 ctrl.numInput.value = nextVal.toFixed(2);
                             }
                         }
@@ -1587,10 +1657,10 @@ app.registerExtension({
                         const st = getActiveStage();
                         for (const [selId, startVal] of dragSnapshot.rows.entries()) {
                             const nextVal = Math.max(
-                                0,
-                                Math.min(1, Number((startVal + delta).toFixed(4)))
+                                -2,
+                                Math.min(3, Number((startVal + delta).toFixed(4)))
                             );
-                            st.overrides[selId] = nextVal;
+                            setStageOverride(st, selId, nextVal);
                         }
                         dragSnapshot = null;
                         saveStateToWidget();
@@ -1604,6 +1674,7 @@ app.registerExtension({
                 numInput.onchange = (e) => {
                     let v = parseFloat(e.target.value);
                     if (Number.isNaN(v)) v = 0.5;
+                    v = Math.max(-2, Math.min(3, v));
                     const sel = this._mergerState.selectedRows;
                     if (rowId && sel.has(rowId) && sel.size > 1) {
                         const delta = v - effectiveValue;
@@ -1615,7 +1686,7 @@ app.registerExtension({
                                 -2,
                                 Math.min(3, Number((startVal + delta).toFixed(4)))
                             );
-                            st.overrides[selId] = nextVal;
+                            setStageOverride(st, selId, nextVal);
                         }
                         saveStateToWidget();
                         renderMergerUI();
@@ -1636,7 +1707,7 @@ app.registerExtension({
                                 -2,
                                 Math.min(3, Number((curVal + stepDelta).toFixed(4)))
                             );
-                            st.overrides[selId] = nextVal;
+                            setStageOverride(st, selId, nextVal);
                         }
                         saveStateToWidget();
                         renderMergerUI();
@@ -1747,8 +1818,7 @@ app.registerExtension({
                         if (rowId && sel.has(rowId) && sel.size > 1) {
                             const st = getActiveStage();
                             for (const selId of sel) {
-                                delete st.overrides[selId];
-                                delete st.op_overrides[selId];
+                                clearStageOverride(st, selId);
                             }
                             saveStateToWidget();
                             renderMergerUI();
@@ -1769,13 +1839,24 @@ app.registerExtension({
                 return row;
             };
 
-            const applyImportedOverridesToStage = (stage, importedOverrides, mergeIntoExisting, invertWeights) => {
+            const applyImportedOverridesToStage = (
+                stage,
+                importedOverrides,
+                mergeIntoExisting,
+                invertWeights
+            ) => {
                 const baseOv = mergeIntoExisting ? { ...(stage.overrides || {}) } : {};
+                if (!mergeIntoExisting) {
+                    stage.auto_zero_keys = [];
+                }
                 for (const [k, rawVal] of Object.entries(importedOverrides)) {
                     const num = parseFloat(rawVal);
                     if (Number.isNaN(num)) continue;
-                    const finalVal = invertWeights ? Number((1.0 - num).toFixed(4)) : Number(num.toFixed(4));
+                    const finalVal = invertWeights
+                        ? Number((1.0 - num).toFixed(4))
+                        : Number(num.toFixed(4));
                     baseOv[k] = finalVal;
+                    markKeyManual(stage, k);
                 }
                 stage.overrides = baseOv;
             };
@@ -1791,14 +1872,16 @@ app.registerExtension({
                 const st = getActiveStage();
 
                 const headerRow = document.createElement("div");
-                headerRow.style.cssText = "display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #333; padding-bottom: 6px;";
+                headerRow.style.cssText =
+                    "display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #333; padding-bottom: 6px;";
                 const title = document.createElement("span");
                 title.style.cssText = "font-weight: bold; color: #f39c12; font-size: 12px;";
                 title.textContent = `Import / Export Block & Layer Values (Active Stage: ${st.id})`;
 
                 const closeBtn = document.createElement("button");
                 closeBtn.textContent = "Close [X]";
-                closeBtn.style.cssText = "padding: 2px 8px; background: #444; color: #fff; border: none; border-radius: 3px; cursor: pointer; font-size: 11px;";
+                closeBtn.style.cssText =
+                    "padding: 2px 8px; background: #444; color: #fff; border: none; border-radius: 3px; cursor: pointer; font-size: 11px;";
                 closeBtn.onclick = () => {
                     this._mergerState.showImpExpModal = false;
                     modalOverlay.style.display = "none";
@@ -1900,28 +1983,35 @@ app.registerExtension({
                 modalOverlay.appendChild(expRow);
 
                 const impOptRow = document.createElement("div");
-                impOptRow.style.cssText = "display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #1e1e1e; padding: 5px 8px; border-radius: 3px;";
+                impOptRow.style.cssText =
+                    "display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #1e1e1e; padding: 5px 8px; border-radius: 3px;";
 
                 const fileInput = document.createElement("input");
                 fileInput.type = "file";
                 fileInput.accept = ".json,.txt";
                 fileInput.style.display = "none";
 
-                const loadFileBtn = makeBtn("Load .json / Workflow File...", "#d35400", () => fileInput.click());
+                const loadFileBtn = makeBtn("Load .json / Workflow File...", "#d35400", () =>
+                    fileInput.click()
+                );
                 impOptRow.appendChild(loadFileBtn);
                 impOptRow.appendChild(fileInput);
 
                 const mergeLbl = document.createElement("label");
-                mergeLbl.style.cssText = "display: flex; align-items: center; gap: 4px; cursor: pointer; font-size: 11px;";
+                mergeLbl.style.cssText =
+                    "display: flex; align-items: center; gap: 4px; cursor: pointer; font-size: 11px;";
                 const mergeCb = document.createElement("input");
                 mergeCb.type = "checkbox";
                 mergeCb.checked = true;
                 mergeLbl.appendChild(mergeCb);
-                mergeLbl.appendChild(document.createTextNode("Merge into current stage (keep non-overlapping keys)"));
+                mergeLbl.appendChild(
+                    document.createTextNode("Merge into current stage (keep non-overlapping keys)")
+                );
                 impOptRow.appendChild(mergeLbl);
 
                 const invLbl = document.createElement("label");
-                invLbl.style.cssText = "display: flex; align-items: center; gap: 4px; cursor: pointer; font-size: 11px;";
+                invLbl.style.cssText =
+                    "display: flex; align-items: center; gap: 4px; cursor: pointer; font-size: 11px;";
                 const invCb = document.createElement("input");
                 invCb.type = "checkbox";
                 invCb.checked = false;
@@ -1932,11 +2022,13 @@ app.registerExtension({
                 modalOverlay.appendChild(impOptRow);
 
                 const candidateRow = document.createElement("div");
-                candidateRow.style.cssText = "display: none; align-items: center; gap: 6px; background: #252525; padding: 5px 8px; border-radius: 3px;";
+                candidateRow.style.cssText =
+                    "display: none; align-items: center; gap: 6px; background: #252525; padding: 5px 8px; border-radius: 3px;";
                 const candLbl = document.createElement("span");
                 candLbl.textContent = "Workflow Node:";
                 const candSelect = document.createElement("select");
-                candSelect.style.cssText = "flex: 1; background: #141414; color: #eee; border: 1px solid #444; font-size: 11px; padding: 2px 4px;";
+                candSelect.style.cssText =
+                    "flex: 1; background: #141414; color: #eee; border: 1px solid #444; font-size: 11px; padding: 2px 4px;";
                 candidateRow.appendChild(candLbl);
                 candidateRow.appendChild(candSelect);
                 modalOverlay.appendChild(candidateRow);
@@ -2005,24 +2097,39 @@ app.registerExtension({
                     }
 
                     if (targetPayload.kind === "overrides") {
-                        applyImportedOverridesToStage(st, targetPayload.overrides, mergeMode, invertMode);
+                        applyImportedOverridesToStage(
+                            st,
+                            targetPayload.overrides,
+                            mergeMode,
+                            invertMode
+                        );
                     } else if (targetPayload.kind === "stage") {
-                        const impSt = normalizeStageObj(targetPayload.stage, this._mergerState.activeStageIdx);
-                        st.global_ratio = invertMode ? Number((1.0 - impSt.global_ratio).toFixed(4)) : impSt.global_ratio;
+                        const impSt = normalizeStageObj(
+                            targetPayload.stage,
+                            this._mergerState.activeStageIdx
+                        );
+                        st.global_ratio = invertMode
+                            ? Number((1.0 - impSt.global_ratio).toFixed(4))
+                            : impSt.global_ratio;
                         st.global_op = impSt.global_op;
                         applyImportedOverridesToStage(st, impSt.overrides, mergeMode, invertMode);
                         st.op_overrides = mergeMode
                             ? { ...(st.op_overrides || {}), ...(impSt.op_overrides || {}) }
                             : { ...(impSt.op_overrides || {}) };
                     } else if (targetPayload.kind === "recipe") {
-                        const stagesArr = targetPayload.recipe.stages || [];
+                        const stagesArr = (targetPayload.recipe.stages || []).slice(
+                            0,
+                            MAX_MERGE_STAGES
+                        );
                         if (stagesArr.length > 0) {
                             this._mergerState.stages = stagesArr.map((s, idx) => {
                                 const norm = normalizeStageObj(s, idx);
                                 if (invertMode) {
                                     norm.global_ratio = Number((1.0 - norm.global_ratio).toFixed(4));
                                     for (const k of Object.keys(norm.overrides)) {
-                                        norm.overrides[k] = Number((1.0 - norm.overrides[k]).toFixed(4));
+                                        norm.overrides[k] = Number(
+                                            (1.0 - norm.overrides[k]).toFixed(4)
+                                        );
                                     }
                                 }
                                 return norm;
@@ -2055,7 +2162,8 @@ app.registerExtension({
                 topBar.innerHTML = "";
 
                 const stageTabRow = document.createElement("div");
-                stageTabRow.style.cssText = "display: flex; align-items: center; gap: 4px; flex-wrap: wrap;";
+                stageTabRow.style.cssText =
+                    "display: flex; align-items: center; gap: 4px; flex-wrap: wrap;";
                 const stageTabBtns = [];
 
                 this._mergerState.stages.forEach((sObj, idx) => {
@@ -2064,8 +2172,12 @@ app.registerExtension({
                     const isStageEnabled = sObj.enabled !== false;
                     tabBtn.textContent = formatStageTabLabel(sObj);
                     stageTabBtns.push(tabBtn);
-                    const fullA = nameMap[sObj.model_a] ? `${sObj.model_a} (${nameMap[sObj.model_a]})` : sObj.model_a;
-                    const fullB = nameMap[sObj.model_b] ? `${sObj.model_b} (${nameMap[sObj.model_b]})` : sObj.model_b;
+                    const fullA = nameMap[sObj.model_a]
+                        ? `${sObj.model_a} (${nameMap[sObj.model_a]})`
+                        : sObj.model_a;
+                    const fullB = nameMap[sObj.model_b]
+                        ? `${sObj.model_b} (${nameMap[sObj.model_b]})`
+                        : sObj.model_b;
                     tabBtn.title = `Stage ${sObj.id}${isStageEnabled ? "" : " (DISABLED)"}: Model A = ${fullA}, Model B = ${fullB}${sObj.fix_zeros ? " [Fix Zeros ON]" : ""}`;
                     tabBtn.style.cssText = `
                         padding: 2px 7px;
@@ -2086,21 +2198,29 @@ app.registerExtension({
                     stageTabRow.appendChild(tabBtn);
                 });
 
+                const atMaxStages = this._mergerState.stages.length >= MAX_MERGE_STAGES;
                 const addStageBtn = document.createElement("button");
                 addStageBtn.textContent = "+ Stage";
+                addStageBtn.disabled = atMaxStages;
+                addStageBtn.title = atMaxStages
+                    ? `Maximum ${MAX_MERGE_STAGES} stages reached`
+                    : "Add a new chained merge stage";
                 addStageBtn.style.cssText = `
                     padding: 2px 6px;
                     font-size: 11px;
-                    cursor: pointer;
-                    background: #27ae60;
-                    color: #fff;
+                    cursor: ${atMaxStages ? "not-allowed" : "pointer"};
+                    background: ${atMaxStages ? "#444" : "#27ae60"};
+                    color: ${atMaxStages ? "#888" : "#fff"};
                     border: none;
                     border-radius: 3px;
                 `;
                 addStageBtn.onclick = () => {
+                    if (this._mergerState.stages.length >= MAX_MERGE_STAGES) return;
                     const nextNum = this._mergerState.stages.length + 1;
-                    const prevStageId = this._mergerState.stages[this._mergerState.stages.length - 1].id;
-                    const nextModelB = connectedModels[Math.min(nextNum, connectedModels.length - 1)] || "m2";
+                    const prevStageId =
+                        this._mergerState.stages[this._mergerState.stages.length - 1].id;
+                    const nextModelB =
+                        connectedModels[Math.min(nextNum, connectedModels.length - 1)] || "m2";
                     this._mergerState.stages.push(
                         normalizeStageObj(
                             {
@@ -2128,11 +2248,13 @@ app.registerExtension({
                 stageTabRow.appendChild(addStageBtn);
 
                 const rightControls = document.createElement("div");
-                rightControls.style.cssText = "margin-left: auto; display: flex; align-items: center; gap: 4px;";
+                rightControls.style.cssText =
+                    "margin-left: auto; display: flex; align-items: center; gap: 4px;";
 
                 const impExpBtn = document.createElement("button");
                 impExpBtn.textContent = "Imp/Exp";
-                impExpBtn.title = "Import or Export block/layer values (supports legacy ModelMergeAnima2_9B & Granular workflows)";
+                impExpBtn.title =
+                    "Import or Export block/layer values (supports legacy ModelMergeAnima2_9B & Granular workflows)";
                 impExpBtn.style.cssText = `
                     padding: 2px 6px;
                     font-size: 10.5px;
@@ -2185,7 +2307,8 @@ app.registerExtension({
                 const validSources = [...connectedModels, ...priorStageIds];
 
                 const srcRow = document.createElement("div");
-                srcRow.style.cssText = "display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; width: 100%;";
+                srcRow.style.cssText =
+                    "display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; width: 100%;";
 
                 const makeSourceDropdown = (currentVal, onSelect, allowNone = false) => {
                     const sel = document.createElement("select");
@@ -2213,7 +2336,9 @@ app.registerExtension({
                         if (srcId === currentVal) o.selected = true;
                         sel.appendChild(o);
                     });
-                    sel.title = nameMap[currentVal] ? `${currentVal}: ${nameMap[currentVal]}` : currentVal;
+                    sel.title = nameMap[currentVal]
+                        ? `${currentVal}: ${nameMap[currentVal]}`
+                        : currentVal;
                     sel.onchange = (e) => onSelect(e.target.value);
                     return sel;
                 };
@@ -2317,7 +2442,8 @@ app.registerExtension({
                 topBar.appendChild(srcRow);
 
                 const actionRow = document.createElement("div");
-                actionRow.style.cssText = "display: flex; align-items: center; gap: 5px; width: 100%;";
+                actionRow.style.cssText =
+                    "display: flex; align-items: center; gap: 5px; width: 100%;";
 
                 const nameLbl = document.createElement("span");
                 nameLbl.textContent = "Name:";
@@ -2326,7 +2452,8 @@ app.registerExtension({
                 nameInput.type = "text";
                 nameInput.placeholder = `${st.id} (optional)`;
                 nameInput.value = st.name || "";
-                nameInput.title = "Optional custom name for this stage (updates stage tab and output slot label)";
+                nameInput.title =
+                    "Optional custom name for this stage (updates stage tab and output slot label)";
                 nameInput.style.cssText = `
                     width: 115px;
                     background: #141414;
@@ -2340,7 +2467,8 @@ app.registerExtension({
                 nameInput.oninput = (e) => {
                     st.name = e.target.value;
                     if (stageTabBtns[this._mergerState.activeStageIdx]) {
-                        stageTabBtns[this._mergerState.activeStageIdx].textContent = formatStageTabLabel(st);
+                        stageTabBtns[this._mergerState.activeStageIdx].textContent =
+                            formatStageTabLabel(st);
                     }
                     syncDynamicModelSlots(this, { allowShrink: false });
                     saveStateToWidget();
@@ -2357,7 +2485,8 @@ app.registerExtension({
                     const selAllBtn = document.createElement("button");
                     selAllBtn.textContent = "Sel All";
                     selAllBtn.title = "Select all visible rows in tree";
-                    selAllBtn.style.cssText = "padding: 2px 6px; font-size: 10px; cursor: pointer; background: #2c3e50; color: #eee; border: none; border-radius: 3px;";
+                    selAllBtn.style.cssText =
+                        "padding: 2px 6px; font-size: 10px; cursor: pointer; background: #2c3e50; color: #eee; border: none; border-radius: 3px;";
                     selAllBtn.onclick = () => {
                         for (const id of visibleRowIdsInOrder) {
                             this._mergerState.selectedRows.add(id);
@@ -2368,7 +2497,8 @@ app.registerExtension({
                     const invSelBtn = document.createElement("button");
                     invSelBtn.textContent = "Inv";
                     invSelBtn.title = "Invert selection among visible rows";
-                    invSelBtn.style.cssText = "padding: 2px 6px; font-size: 10px; cursor: pointer; background: #2c3e50; color: #eee; border: none; border-radius: 3px;";
+                    invSelBtn.style.cssText =
+                        "padding: 2px 6px; font-size: 10px; cursor: pointer; background: #2c3e50; color: #eee; border: none; border-radius: 3px;";
                     invSelBtn.onclick = () => {
                         for (const id of visibleRowIdsInOrder) {
                             if (this._mergerState.selectedRows.has(id)) {
@@ -2381,7 +2511,8 @@ app.registerExtension({
                     };
 
                     const clrSelBtn = document.createElement("button");
-                    clrSelBtn.textContent = selCount > 0 ? `Deselect All (${selCount})` : "Deselect All";
+                    clrSelBtn.textContent =
+                        selCount > 0 ? `Deselect All (${selCount})` : "Deselect All";
                     clrSelBtn.title = "Deselect all selected sliders";
                     clrSelBtn.style.cssText = `
                         padding: 2px 7px;
@@ -2433,13 +2564,80 @@ app.registerExtension({
                 if (this._mergerState.stages.length > 1) {
                     const delBtn = document.createElement("button");
                     delBtn.textContent = "Del Stage";
-                    delBtn.style.cssText = "padding: 2px 6px; font-size: 10px; cursor: pointer; background: #7f1d1d; color: #fff; border: none; border-radius: 3px;";
+                    delBtn.style.cssText =
+                        "padding: 2px 6px; font-size: 10px; cursor: pointer; background: #7f1d1d; color: #fff; border: none; border-radius: 3px;";
                     delBtn.onclick = () => {
-                        this._mergerState.stages.splice(this._mergerState.activeStageIdx, 1);
+                        const delIdx = this._mergerState.activeStageIdx;
+                        const deletedStage = this._mergerState.stages[delIdx];
+                        const deletedId = deletedStage?.id;
+
+                        // Disconnect output wire attached specifically to the deleted stage
+                        if (deletedId && Array.isArray(this.outputs)) {
+                            const delOutIdx = this.outputs.findIndex(
+                                (o) => o && o.name === `model_${deletedId}`
+                            );
+                            if (delOutIdx !== -1 && this.outputs[delOutIdx].links?.length > 0) {
+                                this.disconnectOutput(delOutIdx);
+                            }
+                        }
+
+                        this._mergerState.stages.splice(delIdx, 1);
+
+                        const idRemap = new Map();
                         this._mergerState.stages.forEach((s, i) => {
-                            s.id = `s${i + 1}`;
+                            const oldId = s.id;
+                            const newId = `s${i + 1}`;
+                            if (oldId) idRemap.set(oldId, newId);
+                            s.id = newId;
                         });
-                        this._mergerState.activeStageIdx = Math.max(0, this._mergerState.activeStageIdx - 1);
+
+                        // Rename surviving stage output slots before syncDynamicModelSlots
+                        // so downstream links stay attached to their original stage
+                        if (Array.isArray(this.outputs)) {
+                            for (const out of this.outputs) {
+                                const m = /^model_(s\d+)$/.exec(out?.name || "");
+                                if (m && idRemap.has(m[1])) {
+                                    out.name = `model_${idRemap.get(m[1])}`;
+                                }
+                            }
+                        }
+
+                        // Remap model_a / model_b / model_c references on surviving stages
+                        const fallbackA0 = connectedModels[0] || "m1";
+                        const fallbackB = connectedModels[1] || connectedModels[0] || "m2";
+                        this._mergerState.stages.forEach((s, i) => {
+                            const prevStageFallback =
+                                i > 0 ? this._mergerState.stages[i - 1].id : fallbackA0;
+                            if (s.model_a === deletedId) {
+                                s.model_a = prevStageFallback;
+                            } else if (idRemap.has(s.model_a)) {
+                                s.model_a = idRemap.get(s.model_a);
+                            }
+
+                            if (s.model_b === deletedId) {
+                                s.model_b = fallbackB;
+                            } else if (idRemap.has(s.model_b)) {
+                                s.model_b = idRemap.get(s.model_b);
+                            }
+
+                            if (s.model_c === deletedId) {
+                                s.model_c = "none";
+                            } else if (idRemap.has(s.model_c)) {
+                                s.model_c = idRemap.get(s.model_c);
+                            }
+                        });
+
+                        // Remap cached stageZeroFixes
+                        const oldFixes = this._mergerState.stageZeroFixes || {};
+                        const nextFixes = {};
+                        for (const [oldId, newId] of idRemap.entries()) {
+                            if (oldFixes[oldId]) {
+                                nextFixes[newId] = oldFixes[oldId];
+                            }
+                        }
+                        this._mergerState.stageZeroFixes = nextFixes;
+
+                        this._mergerState.activeStageIdx = Math.max(0, delIdx - 1);
                         syncDynamicModelSlots(this, { allowShrink: true });
                         saveStateToWidget();
                         renderMergerUI();
@@ -2470,7 +2668,8 @@ app.registerExtension({
                     onChangeOp: (opCode) => {
                         st.global_op = opCode;
                         if (opCode === "add_diff" && (!st.model_c || st.model_c === "none")) {
-                            st.model_c = validSources[Math.min(2, validSources.length - 1)] || "m2";
+                            st.model_c =
+                                validSources[Math.min(2, validSources.length - 1)] || "m2";
                         }
                         saveStateToWidget();
                         renderMergerUI();
@@ -2539,21 +2738,21 @@ app.registerExtension({
                         isOpDetached: grpOpDetached,
                         isSelected: this._mergerState.selectedRows.has(grp.id),
                         onChangeValue: (val, shouldRender) => {
-                            st.overrides[grp.id] = val;
+                            setStageOverride(st, grp.id, val);
                             saveStateToWidget();
                             if (shouldRender) renderMergerUI();
                         },
                         onChangeOp: (opCode) => {
                             st.op_overrides[grp.id] = opCode;
                             if (opCode === "add_diff" && (!st.model_c || st.model_c === "none")) {
-                                st.model_c = validSources[Math.min(2, validSources.length - 1)] || "m2";
+                                st.model_c =
+                                    validSources[Math.min(2, validSources.length - 1)] || "m2";
                             }
                             saveStateToWidget();
                             renderMergerUI();
                         },
                         onReattach: () => {
-                            delete st.overrides[grp.id];
-                            delete st.op_overrides[grp.id];
+                            clearStageOverride(st, grp.id);
                             saveStateToWidget();
                             renderMergerUI();
                         },
@@ -2564,9 +2763,11 @@ app.registerExtension({
                         for (const sub of grp.children) {
                             const canExpandSub =
                                 viewMode === "sub_layers" && sub.children && sub.children.length > 0;
-                            const isSubExpanded = canExpandSub && this._mergerState.expandedLvl2.has(sub.id);
+                            const isSubExpanded =
+                                canExpandSub && this._mergerState.expandedLvl2.has(sub.id);
                             const subWDetached = st.overrides && st.overrides[sub.id] !== undefined;
-                            const subOpDetached = st.op_overrides && st.op_overrides[sub.id] !== undefined;
+                            const subOpDetached =
+                                st.op_overrides && st.op_overrides[sub.id] !== undefined;
                             const subDetached = subWDetached || subOpDetached;
                             const subVal = getEffectiveVal(st, grp.id, sub.id);
                             const subOp = getEffectiveOp(st, grp.id, sub.id);
@@ -2594,21 +2795,25 @@ app.registerExtension({
                                 isOpDetached: subOpDetached,
                                 isSelected: this._mergerState.selectedRows.has(sub.id),
                                 onChangeValue: (val, shouldRender) => {
-                                    st.overrides[sub.id] = val;
+                                    setStageOverride(st, sub.id, val);
                                     saveStateToWidget();
                                     if (shouldRender) renderMergerUI();
                                 },
                                 onChangeOp: (opCode) => {
                                     st.op_overrides[sub.id] = opCode;
-                                    if (opCode === "add_diff" && (!st.model_c || st.model_c === "none")) {
-                                        st.model_c = validSources[Math.min(2, validSources.length - 1)] || "m2";
+                                    if (
+                                        opCode === "add_diff" &&
+                                        (!st.model_c || st.model_c === "none")
+                                    ) {
+                                        st.model_c =
+                                            validSources[Math.min(2, validSources.length - 1)] ||
+                                            "m2";
                                     }
                                     saveStateToWidget();
                                     renderMergerUI();
                                 },
                                 onReattach: () => {
-                                    delete st.overrides[sub.id];
-                                    delete st.op_overrides[sub.id];
+                                    clearStageOverride(st, sub.id);
                                     saveStateToWidget();
                                     renderMergerUI();
                                 },
@@ -2617,7 +2822,8 @@ app.registerExtension({
 
                             if (canExpandSub && isSubExpanded) {
                                 for (const leaf of sub.children) {
-                                    const leafWDetached = st.overrides && st.overrides[leaf.id] !== undefined;
+                                    const leafWDetached =
+                                        st.overrides && st.overrides[leaf.id] !== undefined;
                                     const leafOpDetached =
                                         st.op_overrides && st.op_overrides[leaf.id] !== undefined;
                                     const leafDetached = leafWDetached || leafOpDetached;
@@ -2638,22 +2844,26 @@ app.registerExtension({
                                         isOpDetached: leafOpDetached,
                                         isSelected: this._mergerState.selectedRows.has(leaf.id),
                                         onChangeValue: (val, shouldRender) => {
-                                            st.overrides[leaf.id] = val;
+                                            setStageOverride(st, leaf.id, val);
                                             saveStateToWidget();
                                             if (shouldRender) renderMergerUI();
                                         },
                                         onChangeOp: (opCode) => {
                                             st.op_overrides[leaf.id] = opCode;
-                                            if (opCode === "add_diff" && (!st.model_c || st.model_c === "none")) {
+                                            if (
+                                                opCode === "add_diff" &&
+                                                (!st.model_c || st.model_c === "none")
+                                            ) {
                                                 st.model_c =
-                                                    validSources[Math.min(2, validSources.length - 1)] || "m2";
+                                                    validSources[
+                                                        Math.min(2, validSources.length - 1)
+                                                    ] || "m2";
                                             }
                                             saveStateToWidget();
                                             renderMergerUI();
                                         },
                                         onReattach: () => {
-                                            delete st.overrides[leaf.id];
-                                            delete st.op_overrides[leaf.id];
+                                            clearStageOverride(st, leaf.id);
                                             saveStateToWidget();
                                             renderMergerUI();
                                         },
@@ -2685,7 +2895,7 @@ app.registerExtension({
         };
 
         const onDrawBackground = nodeType.prototype.onDrawBackground;
-        nodeType.prototype.onDrawBackground = function (ctx) {
+        nodeType.prototype.onDrawBackground = function () {
             const now = performance.now();
             if (!this._lastSlotCheckTime || now - this._lastSlotCheckTime > 300) {
                 this._lastSlotCheckTime = now;
@@ -2707,7 +2917,11 @@ app.registerExtension({
                     this._mergerState.blockCount = message.detected_tier[0];
                     changed = true;
                 }
-                if (message.leaf_keys && Array.isArray(message.leaf_keys[0]) && message.leaf_keys[0].length > 0) {
+                if (
+                    message.leaf_keys &&
+                    Array.isArray(message.leaf_keys[0]) &&
+                    message.leaf_keys[0].length > 0
+                ) {
                     this._mergerState.customLeafKeys = message.leaf_keys[0];
                     changed = true;
                 }
