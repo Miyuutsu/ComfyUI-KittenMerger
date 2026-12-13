@@ -460,11 +460,12 @@ class AnimaModelSaver:
                         out_sd[f"{prefix}.lora_down.weight"] = down_t.contiguous()
                         out_sd[f"{prefix}.alpha"] = torch.tensor(float(alpha), dtype=torch.float32)
                         if dora_scale_mode != "drop" and hasattr(raw_obj, "get_dora_scale"):
-                            ds = raw_obj.get_dora_scale(k, mode=dora_scale_mode)
-                            if ds is not None:
-                                out_sd[f"{prefix}.dora_scale"] = (
-                                    ds.detach().to(device="cpu", dtype=out_dtype).contiguous()
-                                )
+                            if not bool(entry.get("interpolated", False)):
+                                ds = raw_obj.get_dora_scale(k, mode=dora_scale_mode)
+                                if ds is not None:
+                                    out_sd[f"{prefix}.dora_scale"] = (
+                                        ds.detach().to(device="cpu", dtype=out_dtype).contiguous()
+                                    )
                         lossless_count += 1
                         continue
                     elif "diff" in entry and entry["diff"] is not None:
@@ -501,9 +502,14 @@ class AnimaModelSaver:
                 for sfx, tensor in layer_dict.items():
                     out_sd[f"{prefix}.{sfx}"] = tensor
                 if dora_scale_mode != "drop" and hasattr(raw_obj, "get_dora_scale"):
-                    ds = raw_obj.get_dora_scale(k, mode=dora_scale_mode)
-                    if ds is not None:
-                        out_sd[f"{prefix}.dora_scale"] = ds.detach().to(device="cpu", dtype=out_dtype).contiguous()
+                    entry_orig = lowrank_map.get(k)
+                    is_interp = isinstance(entry_orig, dict) and bool(entry_orig.get("interpolated", False))
+                    if not is_interp:
+                        ds = raw_obj.get_dora_scale(k, mode=dora_scale_mode)
+                        if ds is not None:
+                            out_sd[f"{prefix}.dora_scale"] = (
+                                ds.detach().to(device="cpu", dtype=out_dtype).contiguous()
+                            )
                 svd_count += 1
             del delta_t
 
@@ -854,7 +860,6 @@ class AnimaModelSaver:
         pbar.update_absolute(100, 100)
         result_str = "\n".join(saved_paths) if saved_paths else "Nothing saved."
         send_kitten_progress(unique_id, "done", f"Saved {len(saved_paths)} file(s) ({elapsed:.2f}s)", 100, 100)
-        comfy.utils.common_options = {"verbose": True}
         print(  # noqa: T201
              f"[KittenMerger] AnimaModelSaver saved {len(saved_paths)} file(s) in {elapsed:.2f}s: "
              f"{', '.join(saved_paths)} ({' | '.join(all_summaries)})"

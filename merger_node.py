@@ -947,25 +947,6 @@ class AnimaModelMerger:
         if not models_dict:
             raise ValueError("AnimaModelMerger: Connect at least model_1.")
 
-        merge_sig = (
-            tuple((m, get_model_signature(models_dict[m])) for m in sorted(models_dict.keys())),
-            self.IS_CHANGED(
-                target_tier=target_tier,
-                downscale_absorb=downscale_absorb,
-                upscale_fill_mode=upscale_fill_mode,
-                neighbor_ratio=neighbor_ratio,
-                precision=precision,
-                recipe_json=recipe_json,
-            ),
-        )
-        with AnimaModelMerger._cache_lock:
-            if AnimaModelMerger._last_merge_sig == merge_sig and AnimaModelMerger._last_merge_result is not None:
-                return AnimaModelMerger._last_merge_result
-
-        self._evict_previous_allocations(models_dict.values())
-        gc.collect()
-        comfy.model_management.soft_empty_cache()
-
         t_start_total = time.perf_counter()
         timings = {}
 
@@ -1081,6 +1062,29 @@ class AnimaModelMerger:
                         if str(link_val[0]) == my_id_str and int(link_val[1]) == 0:
                             has_downstream_inspector = True
                             break
+
+        merge_sig = (
+            tuple((m, get_model_signature(models_dict[m])) for m in sorted(models_dict.keys())),
+            self.IS_CHANGED(
+                target_tier=target_tier,
+                downscale_absorb=downscale_absorb,
+                upscale_fill_mode=upscale_fill_mode,
+                neighbor_ratio=neighbor_ratio,
+                precision=precision,
+                recipe_json=recipe_json,
+            ),
+            json_model_output_count,
+            tuple(sorted(wired_stage_ids)),
+            tuple(sorted(wired_passthrough_m_ids)),
+            has_downstream_inspector,
+        )
+        with AnimaModelMerger._cache_lock:
+            if AnimaModelMerger._last_merge_sig == merge_sig and AnimaModelMerger._last_merge_result is not None:
+                return AnimaModelMerger._last_merge_result
+
+        self._evict_previous_allocations(models_dict.values())
+        gc.collect()
+        comfy.model_management.soft_empty_cache()
 
         active_stage_ids = {
             s_id for s_id in stage_ids_in_order

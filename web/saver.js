@@ -11,7 +11,7 @@ function cleanModelName(raw) {
 function getGraphLinkById(graph, linkId) {
     if (!graph || !graph.links || linkId == null) return null;
     if (typeof graph.links.get === "function") {
-        return graph.links.get(linkId);
+        return graph.links.get(linkId) || null;
     }
     return graph.links[linkId] || null;
 }
@@ -19,26 +19,32 @@ function getGraphLinkById(graph, linkId) {
 function findInputLinkObj(node, inp, slotIndex) {
     const graph = node?.graph || app?.graph;
     if (!graph || !inp) return null;
+
     if (inp.link != null) {
         const direct = getGraphLinkById(graph, inp.link);
         if (direct) return direct;
     }
+
     const links = graph.links;
     if (!links) return null;
+    const resolvedIdx = slotIndex ?? (node.inputs ? node.inputs.indexOf(inp) : -1);
     const iter = typeof links.values === "function" ? links.values() : Object.values(links);
     for (const l of iter) {
-        if (l && l.target_id === node.id && l.target_slot === slotIndex) {
-            return l;
-        }
+        if (!l || l.target_id !== node.id) continue;
+        if (l.target_slot === resolvedIdx) return l;
+        if (inp.link != null && l.id === inp.link) return l;
     }
     return null;
 }
 
 function isInputSlotConnected(node, inp, slotIndex) {
     if (!inp) return false;
-    if (inp.link != null) return true;
-    if (node?._isConfiguring || app?.configuringGraph) {
-        return Boolean(findInputLinkObj(node, inp, slotIndex));
+    const linkObj = findInputLinkObj(node, inp, slotIndex);
+    if (linkObj) {
+        if (inp.link == null && linkObj.id != null) {
+            inp.link = linkObj.id;
+        }
+        return true;
     }
     return false;
 }
@@ -76,7 +82,7 @@ function resolveUpstreamModelName(node, inp, slotIndex, visited = new Set()) {
             (!originNode.widgets || originNode.widgets.length === 0))
     ) {
         const targetSlot = originNode.type === "AnimaDtypeConverter" ? linkObj.origin_slot : 0;
-        const targetInp = originNode.inputs?.[targetSlot];
+        const targetInp = originNode.inputs?.[targetSlot] || originNode.inputs?.[0];
         if (targetInp) {
             return resolveUpstreamModelName(originNode, targetInp, targetSlot, visited);
         }
@@ -92,35 +98,110 @@ function resolveUpstreamModelName(node, inp, slotIndex, visited = new Set()) {
                 if (upIdx !== -1) {
                     return (
                         resolveUpstreamModelName(originNode, originNode.inputs[upIdx], upIdx, visited) ||
-                        targetName
+                        (outSlot.label && outSlot.label !== outSlot.name ? outSlot.label : targetName)
                     );
                 }
             }
             const mStage = /^model_(s\d+)$/.exec(outSlot.name);
             if (mStage) {
+                const st = originNode._mergerState?.stages?.find((s) => s.id === mStage[1]);
+                if (st?.name?.trim()) return st.name.trim();
                 return outSlot.label && outSlot.label !== outSlot.name ? outSlot.label : mStage[1];
             }
         }
     }
 
-    const loraWidget = originNode.widgets?.find((w) => w.name === "lora_name");
+    const loraWidget = originNode.widgets?.find((w) => w.name === "lora_name" || w.name === "lora");
     if (loraWidget && loraWidget.value) {
         const loraClean = cleanModelName(String(loraWidget.value));
+        const baseInpIdx = (originNode.inputs || []).findIndex(
+            (x) => x.name === "base_model" || x.name === "model"
+        );
+        if (baseInpIdx !== -1) {
+            const baseClean = resolveUpstreamModelName(
+                originNode,
+                originNode.inputs[baseInpIdx],
+                baseInpIdx,
+                visited
+            );
+            if (baseClean && loraClean) {
+                return `${baseClean}+${loraClean}`;
+            }
+        }
         if (loraClean) return loraClean;
     }
 
-    const preferredWidgetNames = ["model_name", "ckpt_name", "unet_name", "diffusion_name", "vae_name", "clip_name"];
+    const preferredWidgetNames = [
+        "model_name",
+        "ckpt_name",
+        "unet_name",
+        "diffusion_name",
+        "vae_name",
+        "clip_name",
+        "clip_name1",
+        "model",
+        "checkpoint",
+        "unet",
+        "vae",
+        "clip",
+    ];
     if (Array.isArray(originNode.widgets)) {
         for (const wName of preferredWidgetNames) {
             const w = originNode.widgets.find((x) => x.name === wName);
             if (w && typeof w.value === "string" && w.value.trim()) {
                 const cleaned = cleanModelName(w.value);
-                if (cleaned && !cleaned.startsWith("No ")) return cleaned;
+                if (cleaned && !cleaned.startsWith("No ") && cleaned !== "None") return cleaned;
+            }
+        }
+        for (const w of originNode.widgets) {
+            if (
+                typeof w.value === "string" &&
+                /\.(safetensors|sft|ckpt|pt|pth|bin|gguf)$/i.test(w.value.trim())
+            ) {
+                const cleaned = cleanModelName(w.value);
+                if (cleaned) return cleaned;
+            }
+        }
+        if (/Loader|Load/i.test(originNode.type || "") && originNode.widgets.length > 0) {
+            const firstStrWidget = originNode.widgets.find(
+                (w) => typeof w.value === "string" && w.value.trim() && w.value !== "default"
+            );
+            if (firstStrWidget) {
+                const cleaned = cleanModelName(firstStrWidget.value);
+                if (cleaned) return cleaned;
             }
         }
     }
 
+    const modelInpIdx = (originNode.inputs || []).findIndex(
+        (x) => x.name === "model" || x.name === "base_model" || x.type === "MODEL"
+    );
+    if (modelInpIdx !== -1) {
+        const upName = resolveUpstreamModelName(
+            originNode,
+            originNode.inputs[modelInpIdx],
+            modelInpIdx,
+            visited
+        );
+        if (upName) return upName;
+    }
+
+    if (originNode.title && originNode.title !== originNode.type) {
+        return originNode.title.trim();
+    }
+
     return null;
+}
+
+function trimNodeOutputs(node, targetLength) {
+    while (node.outputs && node.outputs.length > targetLength) {
+        const lastIdx = node.outputs.length - 1;
+        if (typeof node.removeOutput === "function") {
+            node.removeOutput(lastIdx);
+        } else {
+            node.outputs.pop();
+        }
+    }
 }
 
 function ensureConfiguredSlotsExist(node, info) {
@@ -143,11 +224,9 @@ function ensureConfiguredSlotsExist(node, info) {
             const spec = info.outputs[node.outputs.length];
             node.addOutput(spec?.name || `output_${node.outputs.length + 1}`, spec?.type || "*");
         }
-        if (node.outputs.length > info.outputs.length) {
-            node.outputs.length = info.outputs.length;
-        }
+        trimNodeOutputs(node, info.outputs.length);
         for (let i = 0; i < info.outputs.length; i++) {
-            if (info.outputs[i]?.name) {
+            if (info.outputs[i]?.name && node.outputs[i]) {
                 node.outputs[i].name = info.outputs[i].name;
                 node.outputs[i].label = info.outputs[i].label || info.outputs[i].name;
                 node.outputs[i].type = info.outputs[i].type || "*";
@@ -173,7 +252,8 @@ app.registerExtension({
             if (!fmtWidget) return;
 
             const isFullDiff = fmtWidget.value === "full_diff (lossless step)";
-            const doraWidget = node.widgets?.find((w) => w.name === "dora_scale"); if (doraWidget) doraWidget.disabled = isFullDiff;
+            const doraWidget = node.widgets?.find((w) => w.name === "dora_scale");
+            if (doraWidget) doraWidget.disabled = isFullDiff;
             const isLokr = fmtWidget.value === "lokr";
             if (rankWidget) rankWidget.disabled = isFullDiff;
             if (lokrWidget) lokrWidget.disabled = !isLokr;
@@ -287,7 +367,7 @@ app.registerExtension({
                     }
 
                     if (canShrink && node.outputs.length > highestOutNeeded) {
-                        node.outputs.length = highestOutNeeded;
+                        trimNodeOutputs(node, highestOutNeeded);
                         didMutate = true;
                     }
 
@@ -296,7 +376,7 @@ app.registerExtension({
                         const k = i + 1;
                         const desiredName = `output_${k}`;
                         const desiredLabel = slotLabels[k] || desiredName;
-                        if (out.name !== desiredName || out.label !== desiredLabel) {
+                        if (out && (out.name !== desiredName || out.label !== desiredLabel)) {
                             out.name = desiredName;
                             out.label = desiredLabel;
                             didMutate = true;
@@ -313,6 +393,10 @@ app.registerExtension({
             if (syncUniversalSlots(node, options)) {
                 node.setDirtyCanvas?.(true, true);
                 app.graph?.setDirtyCanvas(true, true);
+                requestAnimationFrame(() => {
+                    node.setDirtyCanvas?.(true, true);
+                    app.graph?.setDirtyCanvas(true, true);
+                });
             }
         };
 
@@ -330,7 +414,7 @@ app.registerExtension({
             setTimeout(() => {
                 this._isConfiguring = false;
                 checkSlots(this, { allowShrink: true });
-            }, 60);
+            }, 100);
             return r;
         };
 
@@ -338,7 +422,7 @@ app.registerExtension({
         nodeType.prototype.onNodeCreated = function () {
             const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
             if (isConverter && Array.isArray(this.outputs) && this.outputs.length > 1) {
-                this.outputs.length = 1;
+                trimNodeOutputs(this, 1);
             }
             const fmtWidget = this.widgets?.find((w) => w.name === "lora_format");
             if (fmtWidget) {
@@ -358,14 +442,15 @@ app.registerExtension({
             const r = onConnectionsChange ? onConnectionsChange.apply(this, arguments) : undefined;
             checkSlots(this);
             requestAnimationFrame(() => checkSlots(this));
-            setTimeout(() => checkSlots(this), 25);
+            setTimeout(() => checkSlots(this), 50);
+            setTimeout(() => checkSlots(this), 150);
             return r;
         };
 
         const onDrawBackground = nodeType.prototype.onDrawBackground;
         nodeType.prototype.onDrawBackground = function () {
             const now = performance.now();
-            if (!this._lastUnivSlotCheck || now - this._lastUnivSlotCheck > 1000) {
+            if (!this._lastUnivSlotCheck || now - this._lastUnivSlotCheck > 400) {
                 this._lastUnivSlotCheck = now;
                 checkSlots(this);
             }

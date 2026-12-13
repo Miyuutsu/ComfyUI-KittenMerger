@@ -119,8 +119,12 @@ class MergerSchemaPayload(str):
         obj._kitten_precomputed_pair_diffs = precomputed_pair_diffs or {}
         return obj
 
+    def __copy__(self):
+        return self
+
     def __deepcopy__(self, memo):
-        return str(self)
+        memo[id(self)] = self
+        return self
 
 
 class DynamicModelInputs(dict):
@@ -368,6 +372,9 @@ def fmt_val(val, zero_tol=1e-4):
 def get_model_signature(mp):
     if mp is None:
         return None
+    forced_dt = str(getattr(mp, "_kitten_forced_dtype", None))
+    is_lora = bool(getattr(mp, "_kitten_is_lora", False))
+    lora_str = round(float(getattr(mp, "strength", 1.0)), 6) if is_lora else None
     patches = getattr(mp, "patches", {})
     patch_sig = tuple(
         (
@@ -391,7 +398,14 @@ def get_model_signature(mp):
         )
         for k, v in sorted(patches.items())
     )
-    return (id(mp.model), getattr(mp, "patches_uuid", None), hash(patch_sig))
+    return (
+        id(getattr(mp, "model", mp)),
+        getattr(mp, "patches_uuid", None),
+        forced_dt,
+        is_lora,
+        lora_str,
+        hash(patch_sig),
+    )
 
 
 def build_source_to_target_map(manifest):
@@ -760,30 +774,23 @@ def _blend_two_lora_entries(front_entry, back_entry, ratio):
     r = float(ratio)
     if back_entry is None or abs(r - 1.0) <= 1e-7:
         out = dict(front_entry)
+        out.pop("dora_scale", None)
         out["scale"] = float(front_entry.get("scale", 1.0)) * r
+        out["interpolated"] = True
         return out
     if front_entry is None or abs(r) <= 1e-7:
         out = dict(back_entry)
+        out.pop("dora_scale", None)
         out["scale"] = float(back_entry.get("scale", 1.0)) * (1.0 - r)
+        out["interpolated"] = True
         return out
 
     if not isinstance(front_entry, dict) or not isinstance(back_entry, dict):
         return dict(front_entry) if isinstance(front_entry, dict) else front_entry
 
+    # Do NOT synthesize a fake dora_scale for inserted expansion blocks (their base W_0 norms
+    # in the 40-block checkpoint differ from the 28-block native neighbor blocks).
     out = {}
-    dora_f = front_entry.get("dora_scale")
-    dora_b = back_entry.get("dora_scale")
-    if dora_f is not None and dora_b is not None and dora_f.shape == dora_b.shape:
-        out["dora_scale"] = (
-            torch.lerp(dora_b.detach().float(), dora_f.detach().float(), r)
-            .to(dtype=dora_f.dtype)
-            .contiguous()
-            .cpu()
-        )
-    elif dora_f is not None:
-        out["dora_scale"] = dora_f
-    elif dora_b is not None:
-        out["dora_scale"] = dora_b
 
     if (
         "up" in front_entry
@@ -831,6 +838,7 @@ def _blend_two_lora_entries(front_entry, back_entry, ratio):
             out["down"] = down_cat
             out["alpha"] = float(rk_f + rk_b)
             out["scale"] = 1.0
+            out["interpolated"] = True
             return out
 
     if "diff" in front_entry and "diff" in back_entry and front_entry["diff"] is not None and back_entry["diff"] is not None:
@@ -881,6 +889,8 @@ def _remap_lora_entries_single_stage(lora_entries, manifest, is_downscale, fill_
                 (p, s): e for p, s, _, e in entries_by_old_block.get(back_old_idx, [])
             }
             for prefix, suffix, _, front_entry in entries_by_old_block.get(front_old_idx, []):
+                if "adaln_modulation" in suffix:
+                    continue
                 if fill_mode == "zero_gates" and any(suffix.endswith(z) for z in ZERO_INIT_SUFFIXES):
                     continue
                 back_entry = back_lookup.get((prefix, suffix))

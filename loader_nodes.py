@@ -177,8 +177,7 @@ def resolve_underscore_module_to_clean(u_part, is_bias=False):
     )
     if m_blk:
         b_idx, sub, rest = m_blk.groups()
-        rest_dots = rest.replace("_proj", ".proj").replace(".", "_")
-        if rest_dots in ("q_proj", "k_proj", "v_proj", "output_proj", "q_norm", "k_norm", "layer1", "layer2", "1", "2"):
+        if rest in ("q_proj", "k_proj", "v_proj", "output_proj", "q_norm", "k_norm", "layer1", "layer2", "1", "2"):
             return f"blocks.{b_idx}.{sub}.{rest}{ext}"
 
     m_llm_norm = re.match(
@@ -193,6 +192,31 @@ def resolve_underscore_module_to_clean(u_part, is_bias=False):
     if m_llm:
         b_idx, sub, rest = m_llm.groups()
         return f"llm_adapter.blocks.{b_idx}.{sub}.{rest}{ext}"
+
+    for pfx in (
+        "pos_embedder",
+        "x_embedder",
+        "t_embedder",
+        "t_embedding_norm",
+        "final_layer_adaln_modulation",
+        "final_layer_linear",
+        "llm_adapter_embed",
+        "llm_adapter_norm",
+        "llm_adapter_out_proj",
+    ):
+        if u_part == pfx or u_part.startswith(pfx + "_"):
+            mapped_pfx = (
+                pfx.replace("final_layer_adaln_modulation", "final_layer.adaln_modulation")
+                .replace("final_layer_linear", "final_layer.linear")
+                .replace("llm_adapter_embed", "llm_adapter.embed")
+                .replace("llm_adapter_norm", "llm_adapter.norm")
+                .replace("llm_adapter_out_proj", "llm_adapter.out_proj")
+            )
+            tail = u_part[len(pfx):].lstrip("_")
+            if tail:
+                tail = tail.replace("linear_1", "linear_1").replace("_", ".")
+                return f"{mapped_pfx}.{tail}{ext}"
+            return f"{mapped_pfx}{ext}"
 
     return f"{u_part.replace('_', '.')}{ext}"
 
